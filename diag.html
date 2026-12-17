@@ -8,12 +8,17 @@ const tests = {
   worldcover: 'https://services.terrascope.be/wmts/v2?layer=WORLDCOVER_2021_MAP&style=default&tilematrixset=EPSG:3857&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image/png&TileMatrix=EPSG:3857:12&TileCol=771&TileRow=1609',
   openfreemap: 'https://tiles.openfreemap.org/styles/liberty',
   nominatim: 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=us&q=Grand%20Canyon',
+  photon: 'https://photon.komoot.io/api/?q=Grand%20Canyon&limit=1',
+  esri_lulc: 'https://ic.imagery1.arcgis.com/arcgis/rest/services/Sentinel2_10m_LandCover/ImageServer/exportImage?bbox=-12483000,4307000,-12473000,4317000&bboxSR=3857&imageSR=3857&size=256,256&format=png&f=image',
+  esri_nlcd: 'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms?service=WMS&version=1.1.1&request=GetMap&layers=NLCD_2021_Land_Cover_L48&styles=&srs=EPSG:3857&bbox=-12483000,4307000,-12473000,4317000&width=256&height=256&format=image/png',
+  worldcover_s3: 'https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_N36W114_Map.tif',
+  esri_landcover_tiles: 'https://tiledimageservices.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/Esri_2020_Land_Cover_V2/ImageServer?f=json',
 };
 for (const [k, u] of Object.entries(tests)) {
-  try { const t = performance.now(); const r = await fetch(u, { mode: 'cors' }); const b = await r.arrayBuffer();
+  try { const t = performance.now(); const r = await fetch(u, { mode: 'cors', headers: k==='worldcover_s3'?{Range:'bytes=0-1023'}:{} }); const b = await r.arrayBuffer();
     log(`${k}: HTTP ${r.status} ${r.headers.get('content-type')} ${b.byteLength} bytes ${Math.round(performance.now() - t)} ms`);
     if (k === 'usgs' && r.ok) { const Lc = await import('./js/vendor/LercDecode.es.js'); await Lc.load({ locateFile: f => './js/vendor/' + f }); const pb = Lc.decode(b); const px = pb.pixels[0]; let mn = 1e9, mx = -1e9; for (const v of px) { if (v > -500) { mn = Math.min(mn, v); mx = Math.max(mx, v); } } log(`  usgs decoded ${pb.width}x${pb.height} min ${mn.toFixed(2)} max ${mx.toFixed(2)}`); }
-    if (k === 'worldcover' && r.ok) { const bmp = await createImageBitmap(new Blob([b])); const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d'); c.drawImage(bmp, 0, 0); const d = c.getImageData(0, 0, bmp.width, bmp.height).data; const cols = new Map(); for (let i = 0; i < d.length; i += 4) { const key = d[i] + ',' + d[i+1] + ',' + d[i+2] + ',' + d[i+3]; cols.set(key, (cols.get(key) || 0) + 1); } log('  worldcover colours: ' + [...cols].sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => x.join(' x')).join(' | ')); }
+    if ((k === 'worldcover' || k === 'esri_lulc' || k === 'esri_nlcd') && r.ok && /image/.test(r.headers.get('content-type'))) { const bmp = await createImageBitmap(new Blob([b])); const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d'); c.drawImage(bmp, 0, 0); const d = c.getImageData(0, 0, bmp.width, bmp.height).data; const cols = new Map(); for (let i = 0; i < d.length; i += 4) { const key = d[i] + ',' + d[i+1] + ',' + d[i+2] + ',' + d[i+3]; cols.set(key, (cols.get(key) || 0) + 1); } log('  worldcover colours: ' + [...cols].sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => x.join(' x')).join(' | ')); }
   } catch (e) { log(`${k}: FAILED ${e.message}`); }
 }
 log('done');
