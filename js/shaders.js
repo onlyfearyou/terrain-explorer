@@ -13,6 +13,11 @@ export const PALETTE = [
   0x6f9b70, // 9 herbaceous wetland
   0x41795a, // 10 mangroves
   0xaea983, // 11 moss and lichen
+  0x5f8c45, // 12 deciduous forest
+  0x3a6340, // 13 evergreen forest
+  0x4f7944, // 14 mixed forest
+  0xb4c169, // 15 pasture / hay
+  0x587f5b, // 16 woody wetland
 ];
 
 export const terrainVertex = /* glsl */`
@@ -47,7 +52,7 @@ uniform vec3 uHaze;
 uniform float uFogDensity;
 uniform vec3 uCamUp;
 varying vec3 vUp;
-uniform vec3 uPal[12];
+uniform vec3 uPal[17];
 uniform float uDetail;
 varying vec3 vN;
 varying vec2 vUv;
@@ -71,7 +76,7 @@ float octave(vec2 p, float size, float dist) {
 vec3 pal(float id) {
   int i = int(id + 0.5);
   vec3 c = uPal[0];
-  for (int k = 0; k < 12; k++) if (k == i) c = uPal[k];
+  for (int k = 0; k < 17; k++) if (k == i) c = uPal[k];
   return c;
 }
 float cls(vec2 texel) { return floor(texture2D(uLc, (texel + 0.5) / uLcSize).r * 255.0 + 0.5); }

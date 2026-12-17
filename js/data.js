@@ -15,6 +15,11 @@ const WORLDCOVER = (z, x, y) =>
   'https://services.terrascope.be/wmts/v2?layer=WORLDCOVER_2021_MAP&style=default&tilematrixset=EPSG:3857' +
   `&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image/png&TileMatrix=EPSG:3857:${z}&TileCol=${x}&TileRow=${y}`;
 
+// USGS National Land Cover Database (30 m, contiguous US) via the MRLC WMS. Fallback when WorldCover can't be reached.
+const NLCD = (z, x, y) =>
+  'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms?service=WMS&version=1.1.1&request=GetMap' +
+  `&layers=NLCD_2021_Land_Cover_L48&styles=&srs=EPSG:3857&bbox=${tileBounds3857(z, x, y).join(',')}&width=256&height=256&format=image/png&transparent=true`;
+
 export const TERRARIUM_MAX_Z = 15;
 export const USGS_Z = 17;      // 257 px over a z17 tile ≈ 0.9 m per sample in the US
 export const LC_MAX_Z = 14;    // ≈ 7 m per pixel in the US, finer than the 10 m source
@@ -33,6 +38,27 @@ const LC_COLORS = [
   [0x00, 0xcf, 0x75, 10], // mangroves
   [0xfa, 0xe6, 0xa0, 11], // moss and lichen
 ];
+
+// NLCD legend colours → our class ids. 12..16 are classes only NLCD distinguishes.
+const NLCD_COLORS = [
+  [0x46, 0x6b, 0x9f, 8],  // 11 open water
+  [0xd1, 0xde, 0xf8, 7],  // 12 perennial ice / snow
+  [0xde, 0xc5, 0xc5, 5],  // 21 developed, open space
+  [0xd9, 0x92, 0x82, 5],  // 22 developed, low
+  [0xeb, 0x00, 0x00, 5],  // 23 developed, medium
+  [0xab, 0x00, 0x00, 5],  // 24 developed, high
+  [0xb3, 0xac, 0x9f, 6],  // 31 barren (rock, sand, clay)
+  [0x68, 0xab, 0x5f, 12], // 41 deciduous forest
+  [0x1c, 0x5f, 0x2c, 13], // 42 evergreen forest
+  [0xb5, 0xc5, 0x8f, 14], // 43 mixed forest
+  [0xcc, 0xb8, 0x79, 2],  // 52 shrub / scrub
+  [0xdf, 0xdf, 0xc2, 3],  // 71 grassland / herbaceous
+  [0xdc, 0xd9, 0x39, 15], // 81 pasture / hay
+  [0xab, 0x6c, 0x28, 4],  // 82 cultivated crops
+  [0xb8, 0xd9, 0xeb, 16], // 90 woody wetlands
+  [0x6c, 0x9f, 0xb8, 9],  // 95 emergent herbaceous wetlands
+];
+export const LC_NAMES = { l: 'ESA WorldCover 10 m', n: 'USGS NLCD 30 m' };
 
 let lercPromise = null;
 async function lerc() {
@@ -93,8 +119,23 @@ async function loadUsgs(z, x, y, signal) {
   return { kind: 'usgs', w: pb.width, h: pb.height, data: out, min: mn, max: mx, centers: false };
 }
 
+const lcState = { wcFail: 0, wcOk: 0, last: null };
 async function loadLandcover(z, x, y, signal) {
-  const r = await fetch(WORLDCOVER(z, x, y), { signal, mode: 'cors' });
+  if (lcState.wcOk || lcState.wcFail < 3) {
+    try {
+      const v = await loadClasses(WORLDCOVER(z, x, y), LC_COLORS, signal);
+      lcState.wcOk++; lcState.last = 'l';
+      return v;
+    } catch (e) { lcState.wcFail++; }
+  }
+  const v = await loadClasses(NLCD(z, x, y), NLCD_COLORS, signal);
+  lcState.last = 'n';
+  return v;
+}
+export const lcProvider = () => lcState.last;
+
+async function loadClasses(url, palette, signal) {
+  const r = await fetch(url, { signal, mode: 'cors' });
   if (!r.ok) throw new Error('http ' + r.status);
   const img = await pixels(await r.blob());
   const n = img.width * img.height, src = img.data, cls = new Uint8Array(n);
@@ -103,7 +144,7 @@ async function loadLandcover(z, x, y, signal) {
     if (src[i * 4 + 3] < 128) continue;
     const r0 = src[i * 4], g0 = src[i * 4 + 1], b0 = src[i * 4 + 2];
     let best = 0, bd = 1e9;
-    for (const c of LC_COLORS) {
+    for (const c of palette) {
       const d = (c[0] - r0) ** 2 + (c[1] - g0) ** 2 + (c[2] - b0) ** 2;
       if (d < bd) { bd = d; best = c[3]; }
     }

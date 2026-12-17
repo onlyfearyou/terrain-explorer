@@ -30,10 +30,35 @@ export function createPicker(el, onPin) {
   return { map, setPin };
 }
 
-// Place search (OpenStreetMap Nominatim, US only). Runs on submit, not per keystroke.
+// Place search, US only, run on submit (not per keystroke). Tries several free geocoders in turn.
+const GEOCODERS = [
+  async (q) => {
+    const r = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=us&q=' + encodeURIComponent(q));
+    if (!r.ok) throw new Error('nominatim ' + r.status);
+    return (await r.json()).map((x) => ({ name: String(x.display_name), lat: +x.lat, lon: +x.lon }));
+  },
+  async (q) => {
+    const r = await fetch('https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?f=json&countryCode=USA&maxLocations=6&outFields=LongLabel&SingleLine=' + encodeURIComponent(q));
+    if (!r.ok) throw new Error('esri ' + r.status);
+    const j = await r.json();
+    if (j.error) throw new Error('esri ' + j.error.code);
+    return (j.candidates || []).map((c) => ({ name: String(c.attributes?.LongLabel || c.address), lat: +c.location.y, lon: +c.location.x }));
+  },
+  async (q) => {
+    const r = await fetch('https://photon.komoot.io/api/?limit=8&q=' + encodeURIComponent(q));
+    if (!r.ok) throw new Error('photon ' + r.status);
+    return (await r.json()).features.filter((f) => f.properties.countrycode === 'US').slice(0, 6).map((f) => {
+      const p = f.properties;
+      return { name: [p.name, p.city, p.state].filter(Boolean).map(String).join(', '), lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] };
+    });
+  },
+];
+let working = 0;
 export async function search(q) {
-  const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=us&q=' + encodeURIComponent(q);
-  const r = await fetch(url, { headers: { 'Accept-Language': 'en' } });
-  if (!r.ok) throw new Error('Search failed');
-  return (await r.json()).map((x) => ({ name: String(x.display_name), lat: +x.lat, lon: +x.lon }));
+  let lastErr;
+  for (let k = 0; k < GEOCODERS.length; k++) {
+    const i = (working + k) % GEOCODERS.length;
+    try { const res = await GEOCODERS[i](q); working = i; return res; } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
 }

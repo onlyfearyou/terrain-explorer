@@ -1,6 +1,6 @@
 // 3D viewer: renderer, camera modes (walk / fly), input, HUD.
 import * as THREE from 'three';
-import { DataStore } from './data.js';
+import { DataStore, LC_NAMES, lcProvider } from './data.js';
 import { Terrain } from './terrain.js';
 import { skyVertex, skyFragment } from './shaders.js';
 import { llhToEcef, ecefToLlh, enu, radiiAt, D2R } from './geo.js';
@@ -334,7 +334,7 @@ export class Viewer {
     const elev = this.groundH;
     const src = this.mode === 'walk' ? this.terrain.heightAt(this.walk.lat, this.walk.lon) : this.terrain.heightAt(this.fly.lat, this.fly.lon);
     const dem = !src ? '—' : src.src === 'u' ? 'USGS 3DEP lidar, ~1 m' : `elevation tiles, ~${src.z >= 15 ? '4–10' : Math.round(156543 * Math.cos(this.fly.lat) / 2 ** src.z)} m`;
-    const lc = st.dead('l') ? 'land cover unavailable' : 'ESA WorldCover 10 m';
+    const lc = st.dead('l') ? 'land cover unavailable' : (LC_NAMES[lcProvider()] || 'land cover loading');
     this.ui.hud({
       elev, agl: this.mode === 'fly' ? this.agl : null, dem, lc,
       busy: st.active + st.queue.size,
