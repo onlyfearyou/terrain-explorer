@@ -73,7 +73,7 @@ export class Terrain {
     for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) this.roots.push(new Node(2, x, y, null));
     this.frame = 0;
     this.tau = 3;
-    this.buildBudget = 10;
+    this.buildMs = 5;
     this.visible = [];
     this.origin = { lat: 0, lon: 0, ecef: [0, 0, 0], enu: enu(0, 0) };
     this.uniforms = {
@@ -158,7 +158,8 @@ export class Terrain {
   }
 
   // ---------- per-frame selection ----------
-  update(camera, camEcef, viewportH) {
+  update(camera, camEcef, viewportH, camAlt = 0) {
+    this.camAlt = camAlt;
     this.frame++;
     this.camEcef = camEcef;
     this.tmpM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -167,7 +168,8 @@ export class Terrain {
     const cl = len(camEcef);
     this.horizonDot = cl > 6356000 ? (6355000 ** 2) / cl : -Infinity;
     this.camUnit = [camEcef[0] / cl, camEcef[1] / cl, camEcef[2] / cl];
-    this.builds = 0;
+    this.frameStart = performance.now();
+    this.nearRadius = Math.max(1500, Math.min(this.camAlt * 3, 60000));
     for (const m of this.visible) m.visible = false;
     this.visible.length = 0;
     for (const r of this.roots) this.visit(r);
@@ -194,23 +196,36 @@ export class Terrain {
     return ((n.widthM / N) / d) * this.K;
   }
 
+  // Tiles near the camera stay loaded and refined even when off screen, so turning around
+  // shows terrain that is already there instead of reloading it.
+  near(n) {
+    const d = len(sub(this.camEcef, n.center)) - n.radius;
+    return d < this.nearRadius;
+  }
+
   visit(n) {
     n.used = this.frame;
-    if (!this.isVisible(n)) return;
+    const vis = this.isVisible(n);
+    if (!vis && !this.near(n)) return;
     const err = this.screenError(n);
-    if (!n.ready) { this.load(n, err); return; }
-    if (n.z < this.maxZ && err > this.tau) {
+    if (!n.ready) { this.load(n, vis ? err : err * 0.3); return; }
+    const tau = vis ? this.tau : this.tau * 1.6;
+    if (n.z < this.maxZ && err > tau) {
       if (!n.children) {
         n.children = [];
         for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) n.children.push(new Node(n.z + 1, n.x * 2 + i, n.y * 2 + j, n));
       }
+      if (!vis) { for (const c of n.children) this.visit(c); return; }
       let all = true;
       for (const c of n.children) {
         c.used = this.frame;
         if (!c.ready && this.isVisible(c)) { all = false; this.load(c, this.screenError(c)); }
       }
       if (all) { for (const c of n.children) this.visit(c); return; }
+      // keep preparing hidden children too
+      for (const c of n.children) if (!this.isVisible(c) && this.near(c)) this.visit(c);
     }
+    if (!vis) return;
     this.visible.push(n);
     if (n.lcPending) this.attachLc(n);
     if (n.waterPending) this.attachWater(n);
@@ -220,8 +235,7 @@ export class Terrain {
     const s = this.demSource(n.z, n.x, n.y);
     if (!s) return;
     if (s.wait) { this.store.request(s.src, s.z, s.x, s.y, priority); return; }
-    if (this.builds >= this.buildBudget) return;
-    this.builds++;
+    if (performance.now() - this.frameStart > this.buildMs) return;
     this.build(n, s);
   }
 
@@ -427,7 +441,7 @@ export class Terrain {
 
   prune(n) {
     if (!n.children) return;
-    const stale = (x) => this.frame - x.used > 90 && (!x.children || x.children.every(stale));
+    const stale = (x) => this.frame - x.used > 600 && (!x.children || x.children.every(stale));
     if (n.children.every(stale)) { for (const c of n.children) this.disposeNode(c); n.children = null; return; }
     for (const c of n.children) this.prune(c);
   }

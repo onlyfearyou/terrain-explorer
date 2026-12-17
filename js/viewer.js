@@ -20,7 +20,8 @@ export class Viewer {
     this.root = root; this.ui = ui;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
-    this.pr = Math.min(devicePixelRatio || 1, isTouch ? 2 : 1.75);
+    this.prMax = Math.min(devicePixelRatio || 1, isTouch ? 1.5 : 1.75);
+    this.pr = this.prMax;
     this.renderer.setPixelRatio(this.pr);
     root.appendChild(this.renderer.domElement);
     this.canvas = this.renderer.domElement;
@@ -51,6 +52,8 @@ export class Viewer {
     addEventListener('resize', () => this.resize());
     this.resize();
   }
+
+  setPr(pr) { this.pr = pr; this.renderer.setPixelRatio(pr); this.resize(); }
 
   resize() {
     const w = this.root.clientWidth, h = this.root.clientHeight;
@@ -214,7 +217,7 @@ export class Viewer {
     if (this.anim) this.stepAnim();
     const camEcef = this.mode === 'walk' ? this.stepWalk(dt) : this.stepFly(dt);
 
-    this.terrain.update(this.camera, camEcef, this.vh);
+    this.terrain.update(this.camera, camEcef, this.vh, this.agl || 0);
     this.store.pump();
     this.renderer.render(this.scene, this.camera);
     if (t - this.lastHudT > 250) { this.lastHudT = t; this.hud(); }
@@ -226,8 +229,14 @@ export class Viewer {
     if (ft.length < 60 || this.frame++ % 60) return;
     const avg = ft.reduce((a, b) => a + b, 0) / ft.length;
     const T = this.terrain;
-    if (avg > 0.028) T.tau = Math.min(T.tau * 1.25, this.baseTau * 2.5);
-    else if (avg < 0.019) T.tau = Math.max(T.tau / 1.1, this.baseTau);
+    // Too slow: first drop render resolution, then terrain detail. Recover when fast again.
+    if (avg > 0.028) {
+      if (this.pr > 1) this.setPr(Math.max(1, this.pr - 0.25));
+      else T.tau = Math.min(T.tau * 1.25, this.baseTau * 2.5);
+    } else if (avg < 0.018) {
+      if (T.tau > this.baseTau) T.tau = Math.max(T.tau / 1.1, this.baseTau);
+      else if (this.pr < this.prMax) this.setPr(Math.min(this.prMax, this.pr + 0.25));
+    }
   }
 
   stepLoading() {
@@ -277,7 +286,11 @@ export class Viewer {
     const ground = g ? g.h : w.feet;
     if (this.input.jump && w.grounded) { w.vz = JUMP_V; w.grounded = false; }
     this.input.jump = false;
-    if (w.grounded) w.feet = ground;
+    if (w.grounded) {
+      // Ease onto the ground so a switch to finer elevation data doesn't jolt the view.
+      const d = ground - w.feet;
+      w.feet = Math.abs(d) > 0.6 ? w.feet + d * Math.min(1, dt * 4) : ground;
+    }
     else {
       w.vz -= GRAVITY * dt; w.feet += w.vz * dt;
       if (w.feet <= ground) { w.feet = ground; w.vz = 0; w.grounded = true; }

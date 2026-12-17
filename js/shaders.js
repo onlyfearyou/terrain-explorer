@@ -166,22 +166,26 @@ void main() {
   classMat(id, la, lb, mixB, canopy, isForest);
   float sc = 2.2;
   vec4 A = mat(la, wp, sc, far);
-  vec4 B = mat(lb, wp, sc * 1.3, far);
-  float t = clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9 * step(0.01, mixB), 0.0, 1.0);
-  vec4 ground = hblend(A, B, t);
+  vec4 ground = A;
+  if (mixB > 0.01 && lb != la) {
+    vec4 B = mat(lb, wp, sc * 1.3, far);
+    float t = clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0);
+    ground = hblend(A, B, t);
+  }
 
   // Snow above ~3500 m when no land cover says otherwise; rock on steep slopes and high ridges.
   float rockT = smoothstep(0.17, 0.30, slope + (fbm3(wp / 7.0) - 0.5) * 0.12);
   rockT = max(rockT, smoothstep(3500.0, 3900.0, elev) * 0.7);
-  vec4 R = mat(ROCK, wp, 3.5, far);
-  ground = hblend(ground, R, rockT);
+  if (rockT > 0.001) ground = hblend(ground, mat(ROCK, wp, 3.5, far), rockT);
   vec3 alb = toLin(ground.rgb);
 
   // Forests: from eye level you see the floor; from a distance the canopy colour takes over.
   float canopyT = isForest * smoothstep(25.0, 250.0, dist) * (1.0 - rockT * 0.8);
-  float crown = mat(CANOPY, wp, 14.0, far).r;
-  vec3 can = toLin(canopy) * mix(crown * 1.5, 0.9, smoothstep(2000.0, 8000.0, dist)) * (0.85 + 0.3 * fbm3(wp / 60.0));
-  alb = mix(alb, can, canopyT);
+  if (canopyT > 0.001) {
+    float crown = mat(CANOPY, wp, 14.0, far).r;
+    vec3 can = toLin(canopy) * mix(crown * 1.5, 0.9, smoothstep(2000.0, 8000.0, dist)) * (0.85 + 0.3 * fbm3(wp / 60.0));
+    alb = mix(alb, can, canopyT);
+  }
 
   // Larger-scale tonal variation so open ground isn't uniform from the air.
   alb *= 0.88 + 0.24 * fbm3(wp / 180.0);
@@ -192,7 +196,7 @@ void main() {
     float wm = texture2D(uWater, vUv * uWaterXf.zw + uWaterXf.xy).r;
     water = smoothstep(0.45, 0.6, wm + (vnoise(wp / 1.7) - 0.5) * 0.08);
     float bank = smoothstep(0.08, 0.45, wm) * (1.0 - water);
-    alb = mix(alb, toLin(mat(GRAVEL, wp, 1.8, far).rgb) * 0.75, bank * 0.8); // wet bank
+    if (bank > 0.001) alb = mix(alb, toLin(mat(GRAVEL, wp, 1.8, far).rgb) * 0.75, bank * 0.8); // wet bank
   } else if (id == 8.0) water = 1.0;
   water = max(water, smoothstep(0.3, 0.7, vSea));
 
