@@ -1,0 +1,73 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Seam audit</title>
+<script type="importmap">{ "imports": { "three": "./js/vendor/three.module.js" } }</script></head>
+<body><pre id="o">running…</pre>
+<script type="module">
+// Streams terrain for a place exactly as the viewer does (no rendering), then measures how well
+// neighbouring tiles' edges line up. ?at=lat,lon&yaw=deg
+import * as THREE from 'three';
+import { DataStore } from './js/data.js';
+import { Terrain } from './js/terrain.js';
+import { llhToEcef, enu, D2R, lonToTileX, latToTileY } from './js/geo.js';
+const o = document.getElementById('o'); const L = []; const log = (s) => { L.push(s); o.textContent = L.join('\n'); };
+const q = new URLSearchParams(location.search);
+const [la, lo] = (q.get('at') || '34.1205,-118.3215').split(',').map(Number);
+const yaw = (+q.get('yaw') || 0) * D2R;
+const lat = la * D2R, lon = lo * D2R;
+const store = new DataStore(); window.__store = store; const scene = new THREE.Scene(); const T = new Terrain(scene, store);
+T.tau = 5; T.setOrigin(lat, lon);
+const cam = new THREE.PerspectiveCamera(60, 0.5, 0.05, 5e7);
+const t0 = performance.now(); let quiet = 0, feet = null, it = 0;
+while (performance.now() - t0 < 150000) {
+  const g = T.heightAt(lat, lon, true); if (g) feet = g.h;
+  const E = enu(lat, lon), up = E.u;
+  const fwd = [0, 1, 2].map((i) => Math.sin(yaw) * E.e[i] + Math.cos(yaw) * E.n[i]);
+  cam.position.set(0, 0, 0); cam.up.set(...up); cam.lookAt(...fwd); cam.updateMatrixWorld(); cam.updateProjectionMatrix();
+  const ce = llhToEcef(lat, lon, (feet ?? 0) + 1.65);
+  T.update(cam, ce, 844, 1.65); store.pump();
+  const pending = T.wantsNear;
+  quiet = feet != null && pending === 0 ? quiet + 1 : 0;
+  if (++it % 60 === 0) log(`t=${Math.round((performance.now() - t0) / 1000)}s pending=${pending} drawn=${T.visible.length}`);
+  if (quiet > 45) break;
+  await new Promise((r) => setTimeout(r, 16));
+}
+log(`ready after ${Math.round((performance.now() - t0) / 1000)} s, ground ${feet?.toFixed(2)} m, src ${T.heightAt(lat, lon)?.src}`);
+// collect drawn nodes
+const nodes = [];
+const walk = (n) => { if (n.mesh && n.mesh.visible) nodes.push(n); n.children?.forEach(walk); };
+T.roots.forEach(walk);
+const srcCount = {}; for (const n of nodes) { const k = n.demSrc + n.demZ; srcCount[k] = (srcCount[k] || 0) + 1; }
+log('drawn tiles by elevation source: ' + JSON.stringify(srcCount));
+const N = 32;
+// edge height profile of a tile, morph applied, as a function of global coordinate along the edge
+function edgeProfile(n, side) {
+  const g = n.mesh.geometry, h = g.attributes.aGeo.array, m = g.attributes.aMorph.array, e = n.mesh.material.uniforms.uEdge.value;
+  const k = [e.x, e.y, e.z, e.w][side];
+  const pts = [];
+  for (let t = 0; t <= N; t++) {
+    const [i, j] = side === 0 ? [t, 0] : side === 1 ? [N, t] : side === 2 ? [t, N] : [0, t];
+    const idx = j * (N + 1) + i;
+    const d = k > 2.5 ? m[idx * 4 + 3] : k > 1.5 ? m[idx * 4 + 2] : k > 0.5 ? m[idx * 4 + 1] : 0;
+    const gx = (n.x + i / N) / 2 ** n.z, gy = (n.y + j / N) / 2 ** n.z; // global [0,1] coords
+    pts.push([side % 2 === 0 ? gx : gy, h[idx * 3 + 2] + d]);
+  }
+  return pts;
+}
+const interp = (pts, s) => { for (let a = 0; a < pts.length - 1; a++) { const [s0, h0] = pts[a], [s1, h1] = pts[a + 1]; if (s >= Math.min(s0, s1) - 1e-12 && s <= Math.max(s0, s1) + 1e-12) { const f = (s - s0) / (s1 - s0 || 1); return h0 + (h1 - h0) * f; } } return null; };
+let worst = 0, over = 0, pairs = 0; const byDz = {};
+const key = (z, x, y) => `${z}/${x}/${y}`; const map = new Map(nodes.map((n) => [key(n.z, n.x, n.y), n]));
+for (const n of nodes) {
+  for (const [side, dx, dy, opp] of [[1, 1, 0, 3], [2, 0, 1, 0]]) {
+    // find drawn neighbour: same level, coarser, or finer pieces
+    const cand = [];
+    for (let k = 0; k <= 4; k++) { const nb = map.get(key(n.z - k, (n.x + dx) >> k, (n.y + dy) >> k)); if (nb) { cand.push(nb); break; } }
+    if (!cand.length) for (const m2 of nodes) if (m2.z > n.z) { const s = m2.z - n.z; const okx = dx ? m2.x === (n.x + dx) << s : (m2.x >> s) === n.x; const oky = dy ? m2.y === (n.y + dy) << s : (m2.y >> s) === n.y; if (okx && oky) cand.push(m2); }
+    const A = edgeProfile(n, side);
+    for (const nb of cand) {
+      const B = edgeProfile(nb, opp);
+      for (const [s, h] of A) { const hb = interp(B, s); if (hb == null) continue; const d = Math.abs(h - hb); pairs++; if (d > worst) { worst = d; window.__w = { n: [n.z, n.x, n.y, side, n.mesh.material.uniforms.uEdge.value.toArray()], nb: [nb.z, nb.x, nb.y, opp, nb.mesh.material.uniforms.uEdge.value.toArray()], s, h, hb, A: A.slice(0, 5), B: B.slice(0, 5) }; } if (d > 0.5) over++; const dz = Math.abs(nb.z - n.z); byDz[dz] = Math.max(byDz[dz] || 0, d); }
+    }
+  }
+}
+log(`edge samples compared ${pairs}; worst gap ${worst.toFixed(2)} m; samples over 0.5 m: ${over}; worst by level difference ${JSON.stringify(Object.fromEntries(Object.entries(byDz).map(([k, v]) => [k, +v.toFixed(2)])))}`);
+log('worst: ' + JSON.stringify(window.__w)); log('done');
+</script></body></html>

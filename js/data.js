@@ -26,19 +26,25 @@ class Pool {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       this.jobs.set(id, { resolve, reject });
-      this.workers[this.next++ % this.workers.length].postMessage({ id, src, z, x, y });
-      setTimeout(() => { if (this.jobs.has(id)) { this.jobs.delete(id); reject(new Error('timeout')); } }, 30000);
+      // USGS tiles of one 4x4 block go to the same worker, which fetches the block once.
+      const wi = src === 'u' ? (((x >> 2) * 7 + (y >> 2) * 13 + z) >>> 0) : this.next++;
+      this.workers[wi % this.workers.length].postMessage({ id, src, z, x, y });
+      setTimeout(() => { if (this.jobs.has(id)) { this.jobs.delete(id); reject(new Error('timeout')); } }, 60000);
     });
   }
 }
 const pool = new Pool(Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1)));
+
+const blockKey = (q) => q.z + '/' + (q.x >> 2) + '/' + (q.y >> 2);
 
 export class DataStore {
   constructor() {
     this.cache = new Map();     // key -> {state, value, used}
     this.queue = new Map();     // key -> {priority}
     this.active = 0;
-    this.maxActive = 8;
+    this.blocks = new Map(); // USGS block key -> tiles in flight
+    this.water = 0;          // water downloads in flight (optional data, capped so it can't hog slots)
+    this.maxActive = 12;
     this.frame = 0;
     this.failures = { t: 0, u: 0, l: 0, w: 0 };
     this.ok = { t: 0, u: 0, l: 0, w: 0 };
@@ -67,18 +73,28 @@ export class DataStore {
     this.frame++;
     // Forget stale requests (no longer wanted by anything on screen).
     for (const [k, q] of this.queue) if (this.frame - q.frame > 2) this.queue.delete(k);
-    while (this.active < this.maxActive && this.queue.size) {
+    // Slots count downloads, not tiles: USGS tiles whose 4x4 block is already downloading ride along.
+    for (;;) {
       let bk = null, bq = null;
-      for (const [k, q] of this.queue) if (!bq || q.priority > bq.priority) { bk = k; bq = q; }
+      for (const [k, q] of this.queue) {
+        const free = (this.active < this.maxActive && (q.src !== 'w' || this.water < 3)) || (q.src === 'u' && this.blocks.has(blockKey(q)));
+        if (free && (!bq || q.priority > bq.priority)) { bk = k; bq = q; }
+      }
+      if (!bq) break;
       this.queue.delete(bk);
       this.start(bk, bq);
     }
     if (this.cache.size > 1400) this.evict(1100);
   }
   start(k, q) {
-    const entry = { state: 'loading', value: null, used: this.frame };
+    const entry = { state: 'loading', value: null, used: this.frame, t0: performance.now() };
     this.cache.set(k, entry);
-    this.active++;
+    const bkey = q.src === 'u' ? blockKey(q) : null;
+    const rides = bkey && this.blocks.has(bkey);
+    if (bkey) this.blocks.set(bkey, (this.blocks.get(bkey) || 0) + 1);
+    if (!rides) this.active++;
+    if (q.src === 'w') this.water++;
+    entry.slot = !rides;
     pool.run(q.src, q.z, q.x, q.y).then((v) => {
       entry.value = v; entry.state = v ? 'ready' : 'failed';
       if (v?.provider) lastLc = v.provider;
@@ -86,7 +102,12 @@ export class DataStore {
     }).catch((err) => {
       entry.state = 'failed'; this.failures[q.src]++;
       if (this.failures[q.src] <= 2) console.warn('tile load failed', k, err?.message || err);
-    }).finally(() => { this.active--; this.onLoad?.(); });
+    }).finally(() => {
+      if (entry.slot) this.active--;
+      if (q.src === 'w') this.water--;
+      if (bkey) { const c = this.blocks.get(bkey) - 1; c > 0 ? this.blocks.set(bkey, c) : this.blocks.delete(bkey); }
+      this.onLoad?.();
+    });
   }
   evict(target) {
     const arr = [...this.cache.entries()].filter(([, e]) => e.state !== 'loading').sort((a, b) => a[1].used - b[1].used);

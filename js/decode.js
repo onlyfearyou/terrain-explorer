@@ -4,11 +4,17 @@ import { tileBounds3857, tileLat, tileLon, radiiAt, D2R } from './geo.js';
 
 const TERRARIUM = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 // USGS 3DEP dynamic elevation service: best available (1 m lidar where flown).
-const USGS = (z, x, y) => {
-  const b = tileBounds3857(z, x, y);
+// Export pixels are cells covering the bbox, sampled at cell centres. We want samples exactly on the
+// 256-cell tile grid (257 per side, edges shared with neighbours) plus one extra ring for full
+// slope estimates at the edges: 259 cells over the tile grown by 1.5 cells each side.
+// n x n tiles in one export: a big export costs about the same server time as a small one.
+const USGS = (z, x, y, n = 1) => {
+  const t0 = tileBounds3857(z, x, y), t1 = tileBounds3857(z, x + n - 1, y + n - 1);
+  const b = [t0[0], t1[1], t1[2], t0[3]], c = (t0[2] - t0[0]) / 256, g = c * 1.5;
+  const bb = [b[0] - g, b[1] - g, b[2] + g, b[3] + g];
   return 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?' +
-    `bbox=${b.join(',')}&bboxSR=3857&imageSR=3857&size=257,257&format=lerc&pixelType=F32` +
-    '&interpolation=RSP_BilinearInterpolation&noData=-9999&f=image';
+    `bbox=${bb.join(',')}&bboxSR=3857&imageSR=3857&size=${256 * n + 3},${256 * n + 3}&format=lerc&pixelType=F32` +
+    '&interpolation=RSP_BilinearInterpolation&compressionTolerance=0.05&noData=-9999&f=image';
 };
 // ESA WorldCover 10 m land cover (2021) WMTS.
 const WORLDCOVER = (z, x, y) =>
@@ -34,7 +40,7 @@ export const WATER_MIN_Z = 10, WATER_MAX_Z = 16;
 
 export const TERRARIUM_MAX_Z = 15;
 export const USGS_Z = 17;      // 257 px over a z17 tile ≈ 0.9 m per sample in the US
-export const LC_MAX_Z = 14;    // ≈ 7 m per pixel in the US, finer than the 10 m source
+export const LC_MAX_Z = 12;    // ≈ 30 m per pixel: matches NLCD, and every nearby tile shares the same land cover tile
 
 // WorldCover legend colours → our class ids (1..11). 0 = no data.
 const LC_COLORS = [
@@ -98,10 +104,10 @@ async function pixels(blob) {
 }
 
 // Relief normals (east, north, up) and a small ambient-occlusion term from the full-resolution DEM.
-function reliefMap(h, w, hh, z, x, y, centers) {
+function reliefMap(h, w, hh, z, x, y, centers, pxFactor) {
   const latC = tileLat(y + 0.5, z);
   const tileW = (2 * Math.PI * radiiAt(latC).perLon) / 2 ** z;
-  const px = tileW / (centers ? w : w - 1);
+  const px = pxFactor ? (tileW / 256) : tileW / (centers ? w : w - 1);
   const out = new Uint8Array(w * hh * 4);
   const at = (i, j) => h[Math.min(Math.max(j, 0), hh - 1) * w + Math.min(Math.max(i, 0), w - 1)];
   const R = 3;
@@ -122,8 +128,34 @@ function reliefMap(h, w, hh, z, x, y, centers) {
   return out;
 }
 
+// Fetch with a per-attempt timeout and retries: USGS servers sometimes stall for 10+ s on one
+// request, while a retry of the same URL usually comes back in well under a second.
+async function fetchRetry(url, signal, tries = 2, ms = 25000) {
+  let last;
+  for (let a = 0; a < tries; a++) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    const onAbort = () => ctl.abort();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const r = await fetch(url, { signal: ctl.signal, mode: 'cors' });
+      if (r.ok) return r;
+      last = new Error('http ' + r.status);
+      if (r.status < 500 && r.status !== 429) throw last;
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      last = e;
+    } finally {
+      clearTimeout(t);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+    await new Promise(res => setTimeout(res, 300 * (a + 1)));
+  }
+  throw last;
+}
+
 async function loadTerrarium(z, x, y, signal) {
-  const r = await fetch(TERRARIUM(z, x, y), { signal, mode: 'cors' });
+  const r = await fetchRetry(TERRARIUM(z, x, y), signal);
   if (!r.ok) throw new Error('http ' + r.status);
   const img = await pixels(await r.blob());
   const n = img.width * img.height, src = img.data, h = new Float32Array(n);
@@ -137,32 +169,57 @@ async function loadTerrarium(z, x, y, signal) {
     relief: reliefMap(h, img.width, img.height, z, x, y, true) };
 }
 
+// USGS elevation is fetched in 4x4-tile blocks (one 1027 px export) and split per tile.
+// Each tile window is 259 px: the 257 on-grid samples plus one sample of padding per side.
+const USGS_BLOCK = 4;
+const usgsBlocks = new Map();
+function usgsBlock(z, bx, by) {
+  const key = z + '/' + bx + '/' + by;
+  let p = usgsBlocks.get(key);
+  if (!p) {
+    p = (async () => {
+      const [L, r] = await Promise.all([lerc(), fetchRetry(USGS(z, bx * USGS_BLOCK, by * USGS_BLOCK, USGS_BLOCK), null)]);
+      const pb = L.decode(await r.arrayBuffer());
+      return { W: pb.width, px: pb.pixels[0], mask: pb.mask };
+    })();
+    p.catch(() => usgsBlocks.delete(key));
+    usgsBlocks.set(key, p);
+    while (usgsBlocks.size > 6) usgsBlocks.delete(usgsBlocks.keys().next().value);
+  }
+  return p;
+}
+
 async function loadUsgs(z, x, y, signal) {
-  const [L, r] = await Promise.all([lerc(), fetch(USGS(z, x, y), { signal, mode: 'cors' })]);
-  if (!r.ok) throw new Error('http ' + r.status);
-  const buf = await r.arrayBuffer();
-  const pb = L.decode(buf);
-  const px = pb.pixels[0], n = pb.width * pb.height;
-  const out = new Float32Array(n);
+  const bk = await usgsBlock(z, Math.floor(x / USGS_BLOCK), Math.floor(y / USGS_BLOCK));
+  if (signal && signal.aborted) throw new Error('aborted');
+  const W = 259, ox = (x % USGS_BLOCK) * 256, oy = (y % USGS_BLOCK) * 256;
+  const n = W * W, out = new Float32Array(n);
   let mn = Infinity, mx = -Infinity, bad = 0;
-  for (let i = 0; i < n; i++) {
-    const v = px[i];
-    const ok = (!pb.mask || pb.mask[i]) && v > -500 && v < 9000;
-    if (!ok) { out[i] = NaN; bad++; continue; }
-    out[i] = v; if (v < mn) mn = v; if (v > mx) mx = v;
+  for (let j = 0; j < W; j++) for (let i = 0; i < W; i++) {
+    const s = (oy + j) * bk.W + ox + i, v = bk.px[s];
+    const ok = (!bk.mask || bk.mask[s]) && v > -500 && v < 9000;
+    const k = j * W + i;
+    if (!ok) { out[k] = NaN; bad++; continue; }
+    out[k] = v; if (v < mn) mn = v; if (v > mx) mx = v;
   }
   if (bad > n * 0.02) return null; // patchy coverage: fall back to the coarser source
   if (bad) for (let i = 0; i < n; i++) if (Number.isNaN(out[i])) out[i] = mn;
-  // Samples sit exactly on the tile grid (257 over the tile, edges shared).
-  return { kind: 'usgs', w: pb.width, h: pb.height, data: out, min: mn, max: mx, centers: false,
-    relief: reliefMap(out, pb.width, pb.height, z, x, y, false) };
+  // Relief from the padded grid (true slopes at the edges), then crop to the 257 on-grid samples.
+  const G = W - 2;
+  const reliefFull = reliefMap(out, W, W, z, x, y, false, 256 / (W - 1));
+  const data = new Float32Array(G * G), relief = new Uint8Array(G * G * 4);
+  for (let j = 0; j < G; j++) {
+    data.set(out.subarray((j + 1) * W + 1, (j + 1) * W + 1 + G), j * G);
+    relief.set(reliefFull.subarray(((j + 1) * W + 1) * 4, ((j + 1) * W + 1 + G) * 4), j * G * 4);
+  }
+  return { kind: 'usgs', w: G, h: G, data, min: mn, max: mx, centers: false, relief };
 }
 
 const lcState = { wcFail: 0, wcOk: 0, last: null };
 async function loadLandcover(z, x, y, signal) {
   if (lcState.wcOk || lcState.wcFail < 3) {
     try {
-      const v = await loadClasses(WORLDCOVER(z, x, y), LC_COLORS, signal);
+      const v = await loadClasses(WORLDCOVER(z, x, y), LC_COLORS, signal, 1, 8000);
       lcState.wcOk++; lcState.last = 'l'; v.provider = 'l';
       return fillDeveloped(v, z, x);
     } catch (e) { lcState.wcFail++; }
@@ -206,7 +263,7 @@ function fillDeveloped(v, z, x) {
 }
 
 async function loadWater(z, x, y, signal) {
-  const r = await fetch(NHD(z, x, y), { signal, mode: 'cors' });
+  const r = await fetchRetry(NHD(z, x, y), signal, 1, 15000); // water is optional: fail fast
   if (!r.ok) throw new Error('http ' + r.status);
   const ct = r.headers.get('content-type') || '';
   if (!ct.includes('image')) throw new Error('not an image');
@@ -217,8 +274,8 @@ async function loadWater(z, x, y, signal) {
   return { kind: 'water', w: img.width, h: img.height, data: m, any };
 }
 
-async function loadClasses(url, palette, signal) {
-  const r = await fetch(url, { signal, mode: 'cors' });
+async function loadClasses(url, palette, signal, tries = 2, ms = 15000) {
+  const r = await fetchRetry(url, signal, tries, ms);
   if (!r.ok) throw new Error('http ' + r.status);
   const img = await pixels(await r.blob());
   const n = img.width * img.height, src = img.data, cls = new Uint8Array(n);

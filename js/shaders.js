@@ -23,6 +23,8 @@ export const PALETTE = [
 export const terrainVertex = /* glsl */`
 attribute vec3 aGeo;
 attribute float aSea;
+attribute vec4 aMorph;
+uniform vec4 uEdge;
 uniform vec3 uTileCenter;
 varying vec3 vUp;
 varying vec3 vN;
@@ -35,7 +37,15 @@ varying float vSea;
 void main() {
   vUv = uv; vGeo = aGeo; vN = normal; vSea = aSea;
   vUp = normalize(uTileCenter + position);
-  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vec3 p = position;
+  if (aMorph.x >= 0.0) {
+    int side = int(aMorph.x + 0.5);
+    float k = side == 0 ? uEdge.x : side == 1 ? uEdge.y : side == 2 ? uEdge.z : uEdge.w;
+    float d = k > 2.5 ? aMorph.w : k > 1.5 ? aMorph.z : k > 0.5 ? aMorph.y : 0.0;
+    p += vUp * d;
+    vGeo.z += d;
+  }
+  vec4 wp = modelMatrix * vec4(p, 1.0);
   vView = wp.xyz;
   gl_Position = projectionMatrix * viewMatrix * wp;
   #include <logdepthbuf_vertex>

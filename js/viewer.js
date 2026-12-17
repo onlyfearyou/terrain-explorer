@@ -29,7 +29,7 @@ export class Viewer {
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 5e7);
     this.store = new DataStore();
     this.terrain = new Terrain(this.scene, this.store);
-    this.terrain.tau = isTouch ? 3 : 2;
+    this.terrain.tau = isTouch ? 7 : 5; // px per grid cell; relief normal maps carry the finer detail
     this.baseTau = this.terrain.tau;
     const u = this.terrain.uniforms;
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.ShaderMaterial({
@@ -231,13 +231,10 @@ export class Viewer {
     const avg = ft.reduce((a, b) => a + b, 0) / ft.length;
     const T = this.terrain;
     // Too slow: first drop render resolution, then terrain detail. Recover when fast again.
-    if (avg > 0.028) {
-      if (this.pr > 1) this.setPr(Math.max(1, this.pr - 0.25));
-      else T.tau = Math.min(T.tau * 1.25, this.baseTau * 2.5);
-    } else if (avg < 0.018) {
-      if (T.tau > this.baseTau) T.tau = Math.max(T.tau / 1.1, this.baseTau);
-      else if (this.pr < this.prMax) this.setPr(Math.min(this.prMax, this.pr + 0.25));
-    }
+    // Only render resolution adapts; terrain detail stays fixed so tiles never swap on their own.
+    if (this.loading) return;
+    if (avg > 0.028 && this.pr > 1) this.setPr(Math.max(1, this.pr - 0.25));
+    else if (avg < 0.016 && this.pr < this.prMax) this.setPr(Math.min(this.prMax, this.pr + 0.25));
   }
 
   // Hold a loading screen until the terrain around the drop point is fully streamed in.
@@ -246,11 +243,19 @@ export class Viewer {
     const g = this.terrain.heightAt(L.lat, L.lon, true);
     if (g) { if (!L.placed || Math.abs(this.walk.feet - g.h) > 0.01) { this.walk.feet = g.h; L.placed = true; } }
     const fine = g && (g.src === 'u' || st.dead('u') || (g.z >= 15 && performance.now() - L.t > 6000));
-    const pending = st.queue.size + st.active;
-    L.quiet = fine && pending === 0 && this.terrain.visible.length > 0 ? (L.quiet || 0) + 1 : 0;
+    // Ready only when, frame after frame, nothing near the viewer is waiting for data or for its
+    // mesh, land cover or water to be built, and no download is in flight.
+    // Everything within ~4 km must be final; distant tiles get up to 25 s more, then may finish
+    // streaming after the reveal (far away, so it isn't noticeable).
     const elapsed = performance.now() - L.t;
-    if (this.frameNo % 10 === 0) this.ui.loading(true, pending ? `Loading terrain… ${pending} pieces left` : 'Almost ready…');
-    if (L.quiet > 40 || (g && elapsed > 40000)) {
+    const pending = this.terrain.wantsNear + (elapsed < 25000 ? this.terrain.wants : 0);
+    L.quiet = fine && pending === 0 && this.terrain.visible.length > 0 ? (L.quiet || 0) + 1 : 0;
+    if (this.frameNo % 10 === 0) {
+      L.peak = Math.max(L.peak || 1, pending);
+      const pct = Math.round(100 * (1 - pending / L.peak));
+      this.ui.loading(true, pending ? `Loading terrain… ${pct}%` : 'Finishing…');
+    }
+    if (L.quiet > 45 || (g && elapsed > 90000)) {
       this.loading = null;
       this.ui.loading(false);
       this.ui.fade();

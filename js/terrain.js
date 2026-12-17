@@ -7,6 +7,7 @@ import { terrainVertex, terrainFragment, PALETTE } from './shaders.js';
 import { makeMaterialTextures } from './textures.js';
 
 const N = 32; // grid segments per tile edge
+const USGS_MIN_Z = 13; // USGS 3DEP near the viewer; wide low-zoom exports are slow, and terrarium z11+ is the same USGS NED data
 
 // Places below sea level on land; elsewhere sub-zero heights are sea floor and get a sea surface.
 const BASINS = [
@@ -107,26 +108,40 @@ export class Terrain {
   get maxZ() { return this.store.dead('u') ? 18 : 20; }
 
   // ---------- elevation source selection ----------
-  demSource(z, x, y) {
-    if (z >= USGS_Z && !this.store.dead('u')) {
-      const s = z - USGS_Z, dx = x >> s, dy = y >> s;
-      const e = this.store.get('u', USGS_Z, dx, dy);
-      if (!e || e.state === 'loading') return { src: 'u', z: USGS_Z, x: dx, y: dy, entry: e, wait: true };
-      if (e.state === 'ready') return { src: 'u', z: USGS_Z, x: dx, y: dy, entry: e };
-      // failed → fall through to terrarium
+  // One elevation source for everything near the viewer: USGS 3DEP, requested at the tile's own
+  // zoom (corner-aligned 257 grid, so neighbours share identical edge samples). Coarse, far-away
+  // tiles and gaps in USGS coverage use the global terrarium tiles.
+  demSource(z, x, y, readyOnly = false) {
+    if (z >= USGS_MIN_Z && !this.store.dead('u')) {
+      const uz = Math.min(z, USGS_Z), s = z - uz, dx = x >> s, dy = y >> s;
+      const e = this.store.get('u', uz, dx, dy);
+      if (!e || e.state === 'loading') { if (readyOnly) return null; return { src: 'u', z: uz, x: dx, y: dy, entry: e, wait: true }; }
+      if (e.state === 'ready') return { src: 'u', z: uz, x: dx, y: dy, entry: e };
+      // failed or patchy → fall through to terrarium
     }
     for (let dz = Math.min(z, TERRARIUM_MAX_Z); dz >= 0; dz--) {
       const s = z - dz, tx = x >> s, ty = y >> s;
       const e = this.store.get('t', dz, tx, ty);
       if (e && e.state === 'failed') continue;
+      if (readyOnly && (!e || e.state !== 'ready')) return null;
       return { src: 't', z: dz, x: tx, y: ty, entry: e, wait: !e || e.state === 'loading' };
     }
     return null;
   }
 
+  // Height at fractional tile coordinates (X, Y at zoom z) from a resolved source.
+  sampleSource(src, X, Y, z, latD, lonD) {
+    const sc = 2 ** (z - src.z);
+    let h = sampleDem(src.entry.value, X / sc - src.x, Y / sc - src.y);
+    if (h < 0 && !inBasin(latD, lonD)) h = 0;
+    return h;
+  }
+
   lcSource(z, x, y) {
-    if (this.store.dead('l')) return null;
-    for (let dz = Math.min(z, LC_MAX_Z); dz >= 0; dz--) {
+    // Land cover only for tiles at z8+ (continent-scale WMS requests are very slow); farther
+    // tiles use the regional default ground.
+    if (this.store.dead('l') || z < 8) return null;
+    for (let dz = Math.min(z, LC_MAX_Z); dz >= 8; dz--) {
       const s = z - dz, tx = x >> s, ty = y >> s;
       const e = this.store.get('l', dz, tx, ty);
       if (e && e.state === 'failed') continue;
@@ -195,10 +210,12 @@ export class Terrain {
     this.horizonDot = cl > 6356000 ? (6355000 ** 2) / cl : -Infinity;
     this.camUnit = [camEcef[0] / cl, camEcef[1] / cl, camEcef[2] / cl];
     this.frameStart = performance.now();
+    this.wants = 0; this.wantsNear = 0;
     this.nearRadius = Math.max(1500, Math.min(this.camAlt * 3, 60000));
     for (const m of this.visible) m.visible = false;
     this.visible.length = 0;
     for (const r of this.roots) this.visit(r);
+    this.stitch();
     for (const n of this.visible) {
       const m = n.mesh;
       m.visible = true;
@@ -207,6 +224,25 @@ export class Terrain {
     }
     for (let i = 0; i < this.visible.length; i++) this.visible[i] = this.visible[i].mesh;
     if (this.frame % 30 === 0) for (const r of this.roots) this.prune(r);
+  }
+
+  // For each drawn tile, how many levels coarser the drawn neighbour across each edge is.
+  stitch() {
+    const drawn = new Set();
+    for (const n of this.visible) drawn.add(`${n.z}/${n.x}/${n.y}`);
+    const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+    for (const n of this.visible) {
+      const e = n.mesh.material.uniforms.uEdge.value, w = 2 ** n.z;
+      const out = [0, 0, 0, 0];
+      dirs.forEach(([dx, dy], side) => {
+        const nx = (n.x + dx + w) % w, ny = n.y + dy;
+        if (ny < 0 || ny >= w) return;
+        for (let k = 1; k <= 3 && n.z - k >= 0; k++) {
+          if (drawn.has(`${n.z - k}/${nx >> k}/${ny >> k}`)) { out[side] = k; break; }
+        }
+      });
+      e.set(out[0], out[1], out[2], out[3]);
+    }
   }
 
   isVisible(n) {
@@ -234,8 +270,8 @@ export class Terrain {
     const vis = this.isVisible(n);
     if (!vis && !this.near(n)) return;
     const err = this.screenError(n);
-    if (!n.ready) { this.load(n, vis ? err : err * 0.3); return; }
     const tau = vis || len(sub(this.camEcef, n.center)) - n.radius < 400 ? this.tau : this.tau * 1.6;
+    if (!n.ready) { this.load(n, vis ? err : err * 0.3); this.prefetch(n, err, tau, vis, 4); return; }
     if (n.z < this.maxZ && err > tau) {
       if (!n.children) {
         n.children = [];
@@ -253,11 +289,37 @@ export class Terrain {
     }
     if (!vis) return;
     this.visible.push(n);
-    if (n.lcPending) this.attachLc(n);
-    if (n.waterPending) this.attachWater(n);
+    if (n.lcPending) { this.attachLc(n); if (n.lcPending) this.want(n); }
+    if (n.waterPending) { this.attachWater(n); if (n.waterPending) this.wants++; } // water never holds the loading screen
+  }
+
+  // Request the elevation data of the finer tiles this one will split into, so every detail level
+  // downloads in parallel instead of one level after another.
+  prefetch(n, err, tau, vis, depth) {
+    if (depth <= 0 || n.z >= this.maxZ || err <= tau) return;
+    if (!n.children) {
+      n.children = [];
+      for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) n.children.push(new Node(n.z + 1, n.x * 2 + i, n.y * 2 + j, n));
+    }
+    for (const c of n.children) {
+      const cv = vis && this.isVisible(c);
+      if (!cv && !this.near(c)) continue;
+      c.used = this.frame;
+      const ce = this.screenError(c);
+      const d = this.demSource(c.z, c.x, c.y);
+      if (d && d.wait) this.store.request(d.src, d.z, d.x, d.y, (cv ? ce : ce * 0.3) * 0.5);
+      this.prefetch(c, ce, tau, cv, depth - 1);
+    }
+  }
+
+  // Count unfinished work; work within ~4 km of the viewer is what the loading screen waits for.
+  want(n) {
+    this.wants++;
+    if (len(sub(this.camEcef, n.center)) - n.radius < 4000) this.wantsNear++;
   }
 
   load(n, priority) {
+    this.want(n);
     const s = this.demSource(n.z, n.x, n.y);
     if (!s) return;
     if (s.wait) { this.store.request(s.src, s.z, s.x, s.y, priority); return; }
@@ -313,8 +375,36 @@ export class Terrain {
       geo[k + 1] = dx * E.n[0] + dy * E.n[1] + dz * E.n[2];
       geo[k + 2] = heights[idx];
     }
-    // skirts
-    const skirt = Math.min((n.widthM / N) * 1.5, 30000) + 4;
+    // Edge stitching: for every edge vertex, the height change that puts it on the edge of a
+    // neighbour 1, 2 or 3 levels coarser (sampled from that level's own elevation tile, so it
+    // matches the neighbour's vertices exactly). The vertex shader applies the right one each frame.
+    const morph = new Float32Array(total * 4);
+    for (let k = 0; k < nv; k++) morph[k * 4] = -1;
+    const coarseSrc = [null];
+    for (let k = 1; k <= 3; k++) coarseSrc.push(n.z - k >= 0 ? this.demSource(n.z - k, n.x >> k, n.y >> k, true) : null);
+    const vtx = (side, t) => side === 0 ? [t, 0] : side === 1 ? [N, t] : side === 2 ? [t, N] : [0, t];
+    for (let side = 0; side < 4; side++) {
+      for (let t = 0; t <= N; t++) {
+        const [i, j] = vtx(side, t), idx = j * (N + 1) + i;
+        if (morph[idx * 4] >= 0) continue; // corner already assigned
+        morph[idx * 4] = side;
+        for (let k = 1; k <= 3; k++) {
+          const step = 1 << k;
+          const t0 = Math.floor(t / step) * step, t1 = Math.min(t0 + step, N), f = (t - t0) / step;
+          const H = (tt) => {
+            const [ii, jj] = vtx(side, tt);
+            const cs = coarseSrc[k];
+            if (cs) return this.sampleSource(cs, n.x + ii / N, n.y + jj / N, n.z, lats[jj] / D2R, lons[ii] / D2R);
+            return heights[jj * (N + 1) + ii];
+          };
+          const hc = f === 0 ? H(t0) : H(t0) * (1 - f) + H(t1) * f;
+          morph[idx * 4 + k] = hc - heights[idx];
+        }
+      }
+    }
+
+    // skirts (only hide sub-metre cracks now that edges are stitched)
+    const skirt = Math.min((n.widthM / N) * 0.6, 3000) + 2;
     const edges = [];
     for (let i = 0; i <= N; i++) edges.push([i, 0]);
     for (let j = 0; j <= N; j++) edges.push([N, j]);
@@ -331,6 +421,7 @@ export class Terrain {
       uv[dst * 2] = uv[src * 2]; uv[dst * 2 + 1] = uv[src * 2 + 1];
       geo[kd] = geo[ks]; geo[kd + 1] = geo[ks + 1]; geo[kd + 2] = geo[ks + 2];
       sea[dst] = sea[src];
+      for (let q = 0; q < 4; q++) morph[dst * 4 + q] = morph[src * 4 + q];
     });
     const index = [];
     for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
@@ -350,6 +441,7 @@ export class Terrain {
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     g.setAttribute('aGeo', new THREE.BufferAttribute(geo, 3));
     g.setAttribute('aSea', new THREE.BufferAttribute(sea, 1));
+    g.setAttribute('aMorph', new THREE.BufferAttribute(morph, 4));
     g.setIndex(total > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), n.radius);
     const mat = new THREE.ShaderMaterial({
@@ -366,6 +458,7 @@ export class Terrain {
         uHasWater: { value: 0 },
         uArid: { value: aridity(lats[N >> 1] / D2R, lons[N >> 1] / D2R) },
         uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
+        uEdge: { value: new THREE.Vector4(0, 0, 0, 0) },
       },
       vertexShader: terrainVertex,
       fragmentShader: terrainFragment,
