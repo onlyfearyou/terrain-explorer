@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#16241c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Terrain Explorer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&display=swap" rel="stylesheet">
+<link href="js/vendor/maplibre-gl.css" rel="stylesheet">
+<link href="style.css" rel="stylesheet">
+<script type="importmap">{ "imports": { "three": "./js/vendor/three.module.js" } }</script>
+</head>
+<body data-mode="fly">
+<main id="picker">
+  <div id="map"></div>
+  <div class="top">
+    <form id="search" role="search">
+      <input id="q" type="search" placeholder="Search a place in the US" autocomplete="off" enterkeyhint="search" aria-label="Search places">
+      <button type="submit" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+    </form>
+    <ul id="results" hidden></ul>
+  </div>
+  <section id="sheet">
+    <p class="hint">Tap the map to drop a pin, or search above.</p>
+    <div class="pinrow">
+      <div><strong id="pin-info"></strong><small id="pin-note"></small></div>
+      <button id="drop" disabled>Drop In</button>
+    </div>
+  </section>
+</main>
+
+<section id="viewer">
+  <div id="view"></div>
+  <div id="fade"></div>
+  <header class="bar">
+    <button id="back" class="chip" aria-label="Back to map"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Map</button>
+    <div class="seg" role="group" aria-label="View mode">
+      <button id="btn-walk" aria-pressed="false">Walk</button>
+      <button id="btn-fly" aria-pressed="true">Fly</button>
+    </div>
+  </header>
+  <footer class="hud">
+    <div id="hud-elev"></div>
+    <div id="hud-alt"></div>
+    <details><summary id="hud-src"></summary>
+      <p>Elevation: USGS 3D Elevation Program; Terrain Tiles on AWS (Mapzen, USGS, others). Land cover: © ESA WorldCover project 2021, contains modified Copernicus Sentinel data. Map: © OpenStreetMap contributors, OpenFreeMap.</p>
+    </details>
+  </footer>
+  <p class="help desktop-only" data-for="walk">W A S D to walk · drag to look · Space to jump</p>
+  <p class="help desktop-only" data-for="fly">Drag to pan · scroll to zoom · right-drag or Shift-drag to tilt and turn</p>
+  <p class="help touch-only" data-for="fly">Drag to pan · pinch to zoom · two fingers to turn and tilt</p>
+  <div id="stick-zone" class="touch-only"><div id="stick-base" hidden><div id="stick-knob"></div></div></div>
+  <button id="jump" class="touch-only" aria-label="Jump"><svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 19V6M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <div id="loading" hidden><div class="spin"></div><span id="loading-text">Loading…</span></div>
+</section>
+
+<script src="js/vendor/maplibre-gl.js"></script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

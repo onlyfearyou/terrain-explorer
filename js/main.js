@@ -1,0 +1,113 @@
+import { createPicker, search, inMainland } from './picker.js';
+
+const $ = (id) => document.getElementById(id);
+let pin = null, viewer = null;
+
+const fmtFt = (m) => `${Math.round(m * 3.28084).toLocaleString()} ft`;
+const fmtM = (m) => `${Math.round(m).toLocaleString()} m`;
+const fmtDist = (m) => (m >= 1609 ? `${(m / 1609.34).toLocaleString(undefined, { maximumFractionDigits: m > 16000 ? 0 : 1 })} mi` : fmtFt(m));
+
+const picker = createPicker($('map'), (lat, lon) => {
+  pin = { lat, lon };
+  const ok = inMainland(lat, lon);
+  $('pin-info').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+  $('pin-note').textContent = ok ? '' : 'Pick a spot in the mainland US.';
+  $('drop').disabled = !ok;
+  $('sheet').classList.add('has-pin');
+});
+
+// ---- search ----
+const results = $('results');
+$('search').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const q = $('q').value.trim();
+  if (!q) return;
+  results.hidden = false;
+  results.innerHTML = '<li class="muted">Searching…</li>';
+  try {
+    const list = await search(q);
+    results.innerHTML = '';
+    if (!list.length) results.innerHTML = '<li class="muted">No places found in the US.</li>';
+    for (const r of list) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = r.name;
+      b.onclick = () => { results.hidden = true; $('q').blur(); picker.setPin(r.lon, r.lat, true); };
+      li.appendChild(b); results.appendChild(li);
+    }
+  } catch {
+    results.innerHTML = '<li class="muted">Search is unavailable right now.</li>';
+  }
+});
+$('q').addEventListener('input', () => { if (!$('q').value) results.hidden = true; });
+
+// ---- viewer UI hooks ----
+const ui = {
+  loading(on, text) { $('loading').hidden = !on; if (text) $('loading-text').textContent = text; },
+  fade() { const f = $('fade'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); },
+  mode(m) {
+    document.body.dataset.mode = m;
+    $('btn-walk').setAttribute('aria-pressed', m === 'walk');
+    $('btn-fly').setAttribute('aria-pressed', m === 'fly');
+  },
+  coords() {},
+  hud(h) {
+    $('hud-elev').textContent = h.elev == null ? 'Ground —' : `Ground ${fmtFt(h.elev)} · ${fmtM(h.elev)}`;
+    $('hud-alt').textContent = h.agl == null ? '' : `You are ${fmtDist(h.agl)} above it`;
+    $('hud-src').textContent = `${h.dem} · ${h.lc}${h.busy ? ' · loading' : ''}`;
+  },
+};
+
+$('drop').addEventListener('click', async () => {
+  if (!pin) return;
+  document.body.classList.add('viewing');
+  if (!viewer) {
+    ui.loading(true, 'Starting 3D…');
+    const { Viewer } = await import('./viewer.js');
+    viewer = new Viewer($('view'), ui);
+    setupTouch(viewer);
+  }
+  viewer.resize();
+  viewer.dropIn(pin.lat, pin.lon);
+});
+$('back').addEventListener('click', () => {
+  document.body.classList.remove('viewing');
+  viewer?.stop();
+  picker.map.resize();
+});
+$('btn-walk').addEventListener('click', () => viewer?.setMode('walk'));
+$('btn-fly').addEventListener('click', () => viewer?.setMode('fly'));
+
+// ---- on-screen walking controls (thumbstick + jump) ----
+function setupTouch(v) {
+  const pad = $('stick-zone'), knob = $('stick-knob'), base = $('stick-base');
+  let id = null, ox = 0, oy = 0;
+  const R = 56;
+  pad.addEventListener('pointerdown', (e) => {
+    if (id !== null) return;
+    id = e.pointerId; pad.setPointerCapture(id);
+    ox = e.clientX; oy = e.clientY;
+    base.style.left = ox + 'px'; base.style.top = oy + 'px';
+    base.hidden = false; knob.style.transform = 'translate(-50%,-50%)';
+  });
+  pad.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== id) return;
+    let dx = e.clientX - ox, dy = e.clientY - oy;
+    const d = Math.hypot(dx, dy);
+    if (d > R) { dx *= R / d; dy *= R / d; }
+    knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+    v.input.x = dx / R; v.input.y = -dy / R;
+  });
+  const end = (e) => { if (e.pointerId !== id) return; id = null; base.hidden = true; v.input.x = v.input.y = 0; };
+  pad.addEventListener('pointerup', end);
+  pad.addEventListener('pointercancel', end);
+  $('jump').addEventListener('pointerdown', (e) => { e.preventDefault(); v.input.jump = true; });
+}
+
+// Dev hook: ?at=lat,lon drops straight in (used for testing).
+const at = new URLSearchParams(location.search).get('at');
+if (at) {
+  const [la, lo] = at.split(',').map(Number);
+  if (Number.isFinite(la) && Number.isFinite(lo)) { pin = { lat: la, lon: lo }; $('drop').disabled = false; $('drop').click(); }
+}
+window.__app = { get viewer() { return viewer; } };

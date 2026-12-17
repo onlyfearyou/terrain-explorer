@@ -1,0 +1,375 @@
+// Quadtree globe terrain: Web Mercator tiles projected onto the WGS84 ellipsoid,
+// rendered camera-relative so precision holds from orbit down to a footstep.
+import * as THREE from 'three';
+import { llhToEcef, enu, radiiAt, tileLat, tileLon, lonToTileX, latToTileY, sub, dot, len, A, D2R } from './geo.js';
+import { TERRARIUM_MAX_Z, USGS_Z, LC_MAX_Z } from './data.js';
+import { terrainVertex, terrainFragment, PALETTE } from './shaders.js';
+
+const N = 32; // grid segments per tile edge
+
+// Places below sea level on land; elsewhere sub-zero heights are sea floor and get a sea surface.
+const BASINS = [
+  [35.75, 36.85, -117.45, -116.35], // Death Valley
+  [32.4, 33.75, -116.4, -115.0],    // Salton Trough / Imperial Valley
+];
+function inBasin(latD, lonD) {
+  for (const b of BASINS) if (latD > b[0] && latD < b[1] && lonD > b[2] && lonD < b[3]) return true;
+  return false;
+}
+
+function sampleDem(v, u, t) {
+  // u,t in [0,1] across the data tile; v = loaded tile value.
+  let px, py;
+  if (v.centers) { px = u * v.w - 0.5; py = t * v.h - 0.5; }
+  else { px = u * (v.w - 1); py = t * (v.h - 1); }
+  px = Math.min(Math.max(px, 0), v.w - 1); py = Math.min(Math.max(py, 0), v.h - 1);
+  const x0 = Math.floor(px), y0 = Math.floor(py);
+  const x1 = Math.min(x0 + 1, v.w - 1), y1 = Math.min(y0 + 1, v.h - 1);
+  const fx = px - x0, fy = py - y0, d = v.data, w = v.w;
+  const a = d[y0 * w + x0], b = d[y0 * w + x1], c = d[y1 * w + x0], e = d[y1 * w + x1];
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + e * fx) * fy;
+}
+
+class Node {
+  constructor(z, x, y, parent) {
+    this.z = z; this.x = x; this.y = y; this.parent = parent;
+    this.children = null; this.mesh = null; this.ready = false;
+    this.used = 0; this.demKey = null; this.lcKey = null;
+    this.minH = parent ? parent.minH : -100; this.maxH = parent ? parent.maxH : 4500;
+    const latC = tileLat(y + 0.5, z);
+    this.widthM = (2 * Math.PI * radiiAt(latC).perLon) / 2 ** z;
+    this.bounds();
+  }
+  bounds() {
+    const pts = [];
+    for (let j = 0; j <= 2; j++) for (let i = 0; i <= 2; i++) {
+      const lat = tileLat(this.y + j / 2, this.z), lon = tileLon(this.x + i / 2, this.z);
+      pts.push(llhToEcef(lat, lon, this.minH), llhToEcef(lat, lon, this.maxH));
+    }
+    const c = [0, 0, 0];
+    for (const p of pts) { c[0] += p[0]; c[1] += p[1]; c[2] += p[2]; }
+    c[0] /= pts.length; c[1] /= pts.length; c[2] /= pts.length;
+    let r = 0;
+    for (const p of pts) r = Math.max(r, len(sub(p, c)));
+    this.center = c; this.radius = r * 1.02;
+  }
+}
+
+export class Terrain {
+  constructor(scene, store) {
+    this.scene = scene; this.store = store;
+    this.group = new THREE.Group();
+    scene.add(this.group);
+    this.roots = [];
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) this.roots.push(new Node(2, x, y, null));
+    this.frame = 0;
+    this.tau = 3;
+    this.buildBudget = 10;
+    this.visible = [];
+    this.origin = { lat: 0, lon: 0, ecef: [0, 0, 0], enu: enu(0, 0) };
+    this.uniforms = {
+      uSun: { value: new THREE.Vector3(0, 0, 1) },
+      uHaze: { value: new THREE.Color().setHex(0xc9dcea, THREE.LinearSRGBColorSpace) },
+      uFogDensity: { value: 1 / 60000 },
+      uCamUp: { value: new THREE.Vector3(0, 0, 1) },
+      uDetail: { value: 1 },
+      uPal: { value: PALETTE.map((c) => new THREE.Color().setHex(c, THREE.LinearSRGBColorSpace)) },
+      uUseLc: { value: 1 },
+    };
+    this.frustum = new THREE.Frustum();
+    this.tmpM = new THREE.Matrix4();
+    this.tmpS = new THREE.Sphere();
+    this.dummyLc = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
+    this.dummyLc.needsUpdate = true;
+  }
+
+  setOrigin(lat, lon) {
+    this.origin = { lat, lon, ecef: llhToEcef(lat, lon, 0), enu: enu(lat, lon) };
+    // Meshes carry ENU coordinates for texture noise; rebuild them for the new origin.
+    const reset = (n) => { this.disposeNode(n); };
+    for (const r of this.roots) reset(r);
+  }
+
+  get maxZ() { return this.store.dead('u') ? 18 : 20; }
+
+  // ---------- elevation source selection ----------
+  demSource(z, x, y) {
+    if (z >= USGS_Z && !this.store.dead('u')) {
+      const s = z - USGS_Z, dx = x >> s, dy = y >> s;
+      const e = this.store.get('u', USGS_Z, dx, dy);
+      if (!e || e.state === 'loading') return { src: 'u', z: USGS_Z, x: dx, y: dy, entry: e, wait: true };
+      if (e.state === 'ready') return { src: 'u', z: USGS_Z, x: dx, y: dy, entry: e };
+      // failed → fall through to terrarium
+    }
+    for (let dz = Math.min(z, TERRARIUM_MAX_Z); dz >= 0; dz--) {
+      const s = z - dz, tx = x >> s, ty = y >> s;
+      const e = this.store.get('t', dz, tx, ty);
+      if (e && e.state === 'failed') continue;
+      return { src: 't', z: dz, x: tx, y: ty, entry: e, wait: !e || e.state === 'loading' };
+    }
+    return null;
+  }
+
+  lcSource(z, x, y) {
+    if (this.store.dead('l')) return null;
+    for (let dz = Math.min(z, LC_MAX_Z); dz >= 0; dz--) {
+      const s = z - dz, tx = x >> s, ty = y >> s;
+      const e = this.store.get('l', dz, tx, ty);
+      if (e && e.state === 'failed') continue;
+      return { z: dz, x: tx, y: ty, entry: e };
+    }
+    return null;
+  }
+
+  // ---------- height query (for walking / camera collision) ----------
+  heightAt(lat, lon, wantFine = false) {
+    const st = this.store;
+    if (!st.dead('u')) {
+      const fx = lonToTileX(lon, USGS_Z), fy = latToTileY(lat, USGS_Z);
+      const e = st.get('u', USGS_Z, Math.floor(fx), Math.floor(fy));
+      if (e && e.state === 'ready') return { h: sampleDem(e.value, fx - Math.floor(fx), fy - Math.floor(fy)), src: 'u' };
+      if (wantFine && (!e || e.state === 'loading')) { st.request('u', USGS_Z, Math.floor(fx), Math.floor(fy), 1e9); return null; }
+    }
+    for (let z = TERRARIUM_MAX_Z; z >= 0; z--) {
+      const fx = lonToTileX(lon, z), fy = latToTileY(lat, z);
+      const e = st.get('t', z, Math.floor(fx), Math.floor(fy));
+      if (e && e.state === 'ready') {
+        let h = sampleDem(e.value, fx - Math.floor(fx), fy - Math.floor(fy));
+        if (h < 0 && !inBasin(lat / D2R, lon / D2R)) h = 0;
+        return { h, src: 't', z };
+      }
+      if (wantFine && z === TERRARIUM_MAX_Z && (!e || e.state === 'loading')) { st.request('t', z, Math.floor(fx), Math.floor(fy), 1e9); return null; }
+    }
+    return null;
+  }
+
+  // ---------- per-frame selection ----------
+  update(camera, camEcef, viewportH) {
+    this.frame++;
+    this.camEcef = camEcef;
+    this.tmpM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.tmpM);
+    this.K = viewportH / (2 * Math.tan((camera.fov * D2R) / 2));
+    const cl = len(camEcef);
+    this.horizonDot = cl > 6356000 ? (6355000 ** 2) / cl : -Infinity;
+    this.camUnit = [camEcef[0] / cl, camEcef[1] / cl, camEcef[2] / cl];
+    this.builds = 0;
+    for (const m of this.visible) m.visible = false;
+    this.visible.length = 0;
+    for (const r of this.roots) this.visit(r);
+    for (const n of this.visible) {
+      const m = n.mesh;
+      m.visible = true;
+      m.position.set(n.meshCenter[0] - camEcef[0], n.meshCenter[1] - camEcef[1], n.meshCenter[2] - camEcef[2]);
+      m.updateMatrix(); m.matrixWorld.copy(m.matrix);
+    }
+    for (let i = 0; i < this.visible.length; i++) this.visible[i] = this.visible[i].mesh;
+    if (this.frame % 30 === 0) for (const r of this.roots) this.prune(r);
+  }
+
+  isVisible(n) {
+    if (dot(n.center, this.camUnit) + n.radius < this.horizonDot) return false;
+    const c = this.camEcef;
+    this.tmpS.center.set(n.center[0] - c[0], n.center[1] - c[1], n.center[2] - c[2]);
+    this.tmpS.radius = n.radius;
+    return this.frustum.intersectsSphere(this.tmpS);
+  }
+
+  screenError(n) {
+    const d = Math.max(len(sub(this.camEcef, n.center)) - n.radius, 0.5);
+    return ((n.widthM / N) / d) * this.K;
+  }
+
+  visit(n) {
+    n.used = this.frame;
+    if (!this.isVisible(n)) return;
+    const err = this.screenError(n);
+    if (!n.ready) { this.load(n, err); return; }
+    if (n.z < this.maxZ && err > this.tau) {
+      if (!n.children) {
+        n.children = [];
+        for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) n.children.push(new Node(n.z + 1, n.x * 2 + i, n.y * 2 + j, n));
+      }
+      let all = true;
+      for (const c of n.children) {
+        c.used = this.frame;
+        if (!c.ready && this.isVisible(c)) { all = false; this.load(c, this.screenError(c)); }
+      }
+      if (all) { for (const c of n.children) this.visit(c); return; }
+    }
+    this.visible.push(n);
+    if (n.lcPending) this.attachLc(n);
+  }
+
+  load(n, priority) {
+    const s = this.demSource(n.z, n.x, n.y);
+    if (!s) return;
+    if (s.wait) { this.store.request(s.src, s.z, s.x, s.y, priority); return; }
+    if (this.builds >= this.buildBudget) return;
+    this.builds++;
+    this.build(n, s);
+  }
+
+  build(n, s) {
+    const v = s.entry.value;
+    const sc = 2 ** (n.z - s.z);
+    const u0 = n.x / sc - s.x, t0 = n.y / sc - s.y, us = 1 / sc;
+    const nv = (N + 1) * (N + 1);
+    const total = nv + 4 * (N + 1);
+    const ecef = new Float64Array(nv * 3);
+    const heights = new Float32Array(nv);
+    const sea = new Float32Array(total);
+    let mn = Infinity, mx = -Infinity;
+    const lats = new Float64Array(N + 1), lons = new Float64Array(N + 1);
+    for (let k = 0; k <= N; k++) { lats[k] = tileLat(n.y + k / N, n.z); lons[k] = tileLon(n.x + k / N, n.z); }
+    const p = [0, 0, 0];
+    for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+      const idx = j * (N + 1) + i;
+      let h = sampleDem(v, u0 + (i / N) * us, t0 + (j / N) * us);
+      if (h < 0 && !inBasin(lats[j] / D2R, lons[i] / D2R)) { h = 0; sea[idx] = 1; }
+      heights[idx] = h;
+      if (h < mn) mn = h; if (h > mx) mx = h;
+      llhToEcef(lats[j], lons[i], h, p);
+      ecef[idx * 3] = p[0]; ecef[idx * 3 + 1] = p[1]; ecef[idx * 3 + 2] = p[2];
+    }
+    n.minH = mn; n.maxH = mx; n.bounds();
+    const c = n.center;
+    n.meshCenter = c;
+    const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3), uv = new Float32Array(total * 2), geo = new Float32Array(total * 3);
+    const o = this.origin.ecef, E = this.origin.enu;
+    const tileUp = [c[0] / len(c), c[1] / len(c), c[2] / len(c)];
+    const at = (i, j) => (Math.min(Math.max(j, 0), N) * (N + 1) + Math.min(Math.max(i, 0), N)) * 3;
+    for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+      const idx = j * (N + 1) + i, k = idx * 3;
+      const x = ecef[k], y = ecef[k + 1], z = ecef[k + 2];
+      pos[k] = x - c[0]; pos[k + 1] = y - c[1]; pos[k + 2] = z - c[2];
+      const a = at(i - 1, j), b = at(i + 1, j), cc = at(i, j - 1), d = at(i, j + 1);
+      const ex = ecef[b] - ecef[a], ey = ecef[b + 1] - ecef[a + 1], ez = ecef[b + 2] - ecef[a + 2];
+      const sx = ecef[d] - ecef[cc], sy = ecef[d + 1] - ecef[cc + 1], sz = ecef[d + 2] - ecef[cc + 2];
+      // east × south points down; use south × east
+      let nx = sy * ez - sz * ey, ny = sz * ex - sx * ez, nz = sx * ey - sy * ex;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      if (nx * tileUp[0] + ny * tileUp[1] + nz * tileUp[2] < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      nor[k] = nx; nor[k + 1] = ny; nor[k + 2] = nz;
+      uv[idx * 2] = i / N; uv[idx * 2 + 1] = j / N;
+      const dx = x - o[0], dy = y - o[1], dz = z - o[2];
+      geo[k] = dx * E.e[0] + dy * E.e[1] + dz * E.e[2];
+      geo[k + 1] = dx * E.n[0] + dy * E.n[1] + dz * E.n[2];
+      geo[k + 2] = heights[idx];
+    }
+    // skirts
+    const skirt = Math.min((n.widthM / N) * 1.5, 30000) + 4;
+    const edges = [];
+    for (let i = 0; i <= N; i++) edges.push([i, 0]);
+    for (let j = 0; j <= N; j++) edges.push([N, j]);
+    for (let i = N; i >= 0; i--) edges.push([i, N]);
+    for (let j = N; j >= 0; j--) edges.push([0, j]);
+    // edges has 4*(N+1) entries
+    edges.forEach(([i, j], e) => {
+      const src = j * (N + 1) + i, dst = nv + e;
+      const ks = src * 3, kd = dst * 3;
+      const up = [ecef[ks], ecef[ks + 1], ecef[ks + 2]];
+      const ul = len(up);
+      pos[kd] = pos[ks] - (up[0] / ul) * skirt; pos[kd + 1] = pos[ks + 1] - (up[1] / ul) * skirt; pos[kd + 2] = pos[ks + 2] - (up[2] / ul) * skirt;
+      nor[kd] = nor[ks]; nor[kd + 1] = nor[ks + 1]; nor[kd + 2] = nor[ks + 2];
+      uv[dst * 2] = uv[src * 2]; uv[dst * 2 + 1] = uv[src * 2 + 1];
+      geo[kd] = geo[ks]; geo[kd + 1] = geo[ks + 1]; geo[kd + 2] = geo[ks + 2];
+      sea[dst] = sea[src];
+    });
+    const index = [];
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const a = j * (N + 1) + i, b = a + 1, cc = a + N + 1, d = cc + 1;
+      index.push(a, cc, b, b, cc, d);
+    }
+    const ring = (e) => nv + e;
+    const edgeSrc = edges.map(([i, j]) => j * (N + 1) + i);
+    for (let e = 0; e < edges.length - 1; e++) {
+      if ((e + 1) % (N + 1) === 0) continue; // corner break between edges
+      const a = edgeSrc[e], b = edgeSrc[e + 1], ad = ring(e), bd = ring(e + 1);
+      index.push(a, ad, b, b, ad, bd);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setAttribute('aGeo', new THREE.BufferAttribute(geo, 3));
+    g.setAttribute('aSea', new THREE.BufferAttribute(sea, 1));
+    g.setIndex(total > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), n.radius);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        ...this.uniforms,
+        uLc: { value: this.dummyLc },
+        uLcXf: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uLcSize: { value: new THREE.Vector2(1, 1) },
+        uHasLc: { value: 0 },
+        uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
+      },
+      vertexShader: terrainVertex,
+      fragmentShader: terrainFragment,
+      side: THREE.DoubleSide,
+    });
+    if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.material.dispose(); this.group.remove(n.mesh); }
+    const m = new THREE.Mesh(g, mat);
+    m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
+    this.group.add(m);
+    n.mesh = m; n.ready = true; n.demSrc = s.src; n.demZ = s.z;
+    n.lcPending = true;
+    this.attachLc(n);
+  }
+
+  attachLc(n) {
+    const s = this.lcSource(n.z, n.x, n.y);
+    if (!s) { n.lcPending = false; return; }
+    if (!s.entry || s.entry.state === 'loading') {
+      this.store.request('l', s.z, s.x, s.y, this.screenError(n) * 0.5);
+      // Meanwhile use any coarser ancestor that is ready.
+      for (let dz = s.z - 1; dz >= 0; dz--) {
+        const sh = n.z - dz, e = this.store.get('l', dz, n.x >> sh, n.y >> sh);
+        if (e && e.state === 'ready') { this.applyLc(n, dz, n.x >> sh, n.y >> sh, e, true); break; }
+      }
+      return;
+    }
+    this.applyLc(n, s.z, s.x, s.y, s.entry, false);
+  }
+
+  applyLc(n, z, x, y, e, stillPending) {
+    if (n.lcZ === z && !stillPending) { n.lcPending = false; return; }
+    if (!e.value.tex) {
+      const v = e.value;
+      const t = new THREE.DataTexture(v.data, v.w, v.h, THREE.RedFormat, THREE.UnsignedByteType);
+      t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.flipY = false;
+      t.needsUpdate = true;
+      v.tex = t;
+    }
+    const sc = 2 ** (n.z - z);
+    const u = n.mesh.material.uniforms;
+    u.uLc.value = e.value.tex;
+    u.uLcXf.value.set(n.x / sc - x, n.y / sc - y, 1 / sc, 1 / sc);
+    u.uLcSize.value.set(e.value.w, e.value.h);
+    u.uHasLc.value = e.value.any > 0 ? 1 : 0;
+    n.lcZ = z;
+    n.lcPending = stillPending;
+  }
+
+  disposeNode(n) {
+    if (n.children) for (const c of n.children) this.disposeNode(c);
+    n.children = null;
+    if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.material.dispose(); this.group.remove(n.mesh); }
+    n.mesh = null; n.ready = false; n.lcZ = undefined;
+  }
+
+  prune(n) {
+    if (!n.children) return;
+    const stale = (x) => this.frame - x.used > 90 && (!x.children || x.children.every(stale));
+    if (n.children.every(stale)) { for (const c of n.children) this.disposeNode(c); n.children = null; return; }
+    for (const c of n.children) this.prune(c);
+  }
+
+  stats() {
+    let fine = 0;
+    for (const m of this.visible) fine++;
+    return { tiles: fine };
+  }
+}
