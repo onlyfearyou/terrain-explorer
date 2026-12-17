@@ -29,6 +29,7 @@ export class Viewer {
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 5e7);
     this.store = new DataStore();
     this.terrain = new Terrain(this.scene, this.store);
+    this.terrain.renderer = this.renderer;
     this.terrain.tau = isTouch ? 7 : 5; // px per grid cell; relief normal maps carry the finer detail
     this.baseTau = this.terrain.tau;
     const u = this.terrain.uniforms;
@@ -234,7 +235,7 @@ export class Viewer {
     // Only render resolution adapts; terrain detail stays fixed so tiles never swap on their own.
     if (this.loading) return;
     if (avg > 0.028 && this.pr > 1) this.setPr(Math.max(1, this.pr - 0.25));
-    else if (avg < 0.016 && this.pr < this.prMax) this.setPr(Math.min(this.prMax, this.pr + 0.25));
+    // never step back up: resizing the canvas causes a hitch, and up/down oscillation stutters
   }
 
   // Hold a loading screen until the terrain around the drop point is fully streamed in.
@@ -324,7 +325,8 @@ export class Viewer {
     // Keep the camera above the ground.
     const c = ecefToLlh(cam[0], cam[1], cam[2]);
     const cg = this.terrain.heightAt(c.lat, c.lon);
-    const floor = (cg ? cg.h : f.th) + 2;
+    const cm = this.terrain.meshHeightAt(c.lat, c.lon); // the drawn surface can sit above the fine data
+    const floor = Math.max(cg ? cg.h : f.th, cm != null ? cm : -1e9) + 2;
     if (c.h < floor) cam = llhToEcef(c.lat, c.lon, floor);
     const alt = Math.max(c.h, floor) - (cg ? cg.h : f.th);
     this.camera.near = clamp(alt * 0.02, 0.05, 1000);

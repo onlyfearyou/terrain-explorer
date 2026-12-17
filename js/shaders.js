@@ -59,6 +59,8 @@ uniform vec2 uLcSize;
 uniform float uHasLc;
 uniform float uUseLc;
 uniform sampler2D uRelief;
+uniform sampler2D uFeat;
+uniform float uLidar;
 uniform vec4 uReliefXf;
 uniform sampler2D uWater;
 uniform vec4 uWaterXf;
@@ -120,13 +122,14 @@ void classMat(float id, out float la, out float lb, out float mixB, out vec3 can
     isForest = 1.0; la = FOREST; lb = pick(GRASS, DRY); mixB = 0.25;
     canopy = id == 13.0 ? vec3(0.17, 0.27, 0.16) : id == 12.0 ? vec3(0.27, 0.38, 0.19) : id == 16.0 ? vec3(0.30, 0.38, 0.21) : vec3(0.22, 0.32, 0.18);
     canopy = mix(canopy, canopy * vec3(1.1, 1.0, 0.8), A);
+    if (id == 16.0) canopy = mix(canopy, vec3(0.40, 0.34, 0.17), A); // arid riparian woods (cottonwood bosque)
   } else if (id == 2.0) { la = pick(DRY, DESERT); lb = DRY; mixB = 0.35; }
   else if (id == 3.0 || id == 11.0) { la = pick(GRASS, DRY); lb = DESERT; mixB = 0.2 * A; }
   else if (id == 4.0) { la = pick(GRASS, DRY); lb = GRAVEL; mixB = 0.15; }
-  else if (id == 15.0) { la = GRASS; lb = DRY; mixB = 0.25 * A; }
+  else if (id == 15.0) { la = pick(GRASS, DRY); lb = pick(DRY, DESERT); mixB = 0.25; }
   else if (id == 6.0) { la = pick(GRAVEL, SAND); lb = ROCK; mixB = 0.3; }
   else if (id == 7.0) { la = SNOW; lb = SNOW; }
-  else if (id == 9.0) { la = GRASS; lb = GRAVEL; mixB = 0.3; }
+  else if (id == 9.0) { la = pick(GRASS, DESERT); lb = pick(GRAVEL, DRY); mixB = 0.35; }
   else if (id == 8.0) { la = GRAVEL; lb = SAND; mixB = 0.4; }
   else if (id == 0.0) { la = pick(GRASS, DRY); lb = DESERT; mixB = 0.3 * A; }
 }
@@ -159,38 +162,102 @@ void main() {
   float slope = 1.0 - clamp(dot(n, up), 0.0, 1.0);
   float ao = mix(1.0, rel.a, 0.85);
 
-  // ---- land cover class (dithered nearest, so boundaries are organic, not pixel squares) ----
-  float id = 0.0;
+  // ---- land cover: blend the 4 surrounding 30 m cells by weight (warped by noise so borders
+  // wander organically), keep the two strongest classes, and mix them with a height blend. ----
   float far = smoothstep(300.0, 4000.0, dist);
+  float id1 = 0.0, id2 = 0.0, w2 = 0.0;
   if (uHasLc > 0.5 && uUseLc > 0.5) {
     vec2 luv = vUv * uLcXf.zw + uLcXf.xy;
-    vec2 jit = (vec2(fbm3(wp / 45.0), fbm3(wp / 45.0 + 17.3)) - 0.5) * 2.4 * (1.0 - smoothstep(3000.0, 9000.0, dist));
-    jit += (vec2(fbm3(wp / 11.0), fbm3(wp / 11.0 + 7.1)) - 0.5) * (1.0 - smoothstep(800.0, 2500.0, dist));
-    jit += (vec2(vnoise(wp / 2.3), vnoise(wp / 2.3 + 5.1)) - 0.5) * 0.35 * (1.0 - smoothstep(60.0, 200.0, dist));
-    vec2 px = luv * uLcSize + jit * 1.1;
-    id = floor(texture2D(uLc, (floor(px) + 0.5) / uLcSize).r * 255.0 + 0.5);
+    float near = 1.0 - smoothstep(3000.0, 9000.0, dist);
+    vec2 warp = (vec2(fbm3(wp / 60.0), fbm3(wp / 60.0 + 17.3)) - 0.5) * 1.6 * near
+              + (vec2(fbm3(wp / 14.0), fbm3(wp / 14.0 + 7.1)) - 0.5) * 0.6 * (1.0 - smoothstep(600.0, 2000.0, dist));
+    vec2 px = luv * uLcSize - 0.5 + warp;
+    vec2 i0 = floor(px), f = px - i0;
+    f = smoothstep(0.0, 1.0, f);
+    float c00 = floor(texture2D(uLc, (i0 + vec2(0.5, 0.5)) / uLcSize).r * 255.0 + 0.5);
+    float c10 = floor(texture2D(uLc, (i0 + vec2(1.5, 0.5)) / uLcSize).r * 255.0 + 0.5);
+    float c01 = floor(texture2D(uLc, (i0 + vec2(0.5, 1.5)) / uLcSize).r * 255.0 + 0.5);
+    float c11 = floor(texture2D(uLc, (i0 + vec2(1.5, 1.5)) / uLcSize).r * 255.0 + 0.5);
+    float k00 = (1.0 - f.x) * (1.0 - f.y), k10 = f.x * (1.0 - f.y), k01 = (1.0 - f.x) * f.y, k11 = f.x * f.y;
+    // total weight per distinct class
+    float s00 = k00 + (c10 == c00 ? k10 : 0.0) + (c01 == c00 ? k01 : 0.0) + (c11 == c00 ? k11 : 0.0);
+    float s10 = k10 + (c00 == c10 ? k00 : 0.0) + (c01 == c10 ? k01 : 0.0) + (c11 == c10 ? k11 : 0.0);
+    float s01 = k01 + (c00 == c01 ? k00 : 0.0) + (c10 == c01 ? k10 : 0.0) + (c11 == c01 ? k11 : 0.0);
+    float s11 = k11 + (c00 == c11 ? k00 : 0.0) + (c10 == c11 ? k10 : 0.0) + (c01 == c11 ? k01 : 0.0);
+    float w1 = s00; id1 = c00;
+    if (s10 > w1) { w1 = s10; id1 = c10; }
+    if (s01 > w1) { w1 = s01; id1 = c01; }
+    if (s11 > w1) { w1 = s11; id1 = c11; }
+    id2 = id1;
+    if (c00 != id1 && s00 > w2) { w2 = s00; id2 = c00; }
+    if (c10 != id1 && s10 > w2) { w2 = s10; id2 = c10; }
+    if (c01 != id1 && s01 > w2) { w2 = s01; id2 = c01; }
+    if (c11 != id1 && s11 > w2) { w2 = s11; id2 = c11; }
+    w2 = w2 / max(w1 + w2, 1e-4);
   }
+  float id = id1;
 
-  gSoft = mix(0.25, 2.0, smoothstep(30.0, 400.0, dist));
-  float la, lb, mixB, isForest; vec3 canopy;
-  classMat(id, la, lb, mixB, canopy, isForest);
+  gSoft = mix(0.35, 2.0, smoothstep(30.0, 400.0, dist));
   float sc = 2.2;
-  vec4 A = mat(la, wp, sc, far);
-  vec4 ground = A;
-  if (mixB > 0.01 && lb != la) {
-    vec4 B = mat(lb, wp, sc * 1.3, far);
-    float t = clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0);
-    ground = hblend(A, B, t);
+  float la, lb, mixB, isForest; vec3 canopy;
+  classMat(id1, la, lb, mixB, canopy, isForest);
+  vec4 ground = mat(la, wp, sc, far);
+  if (mixB > 0.01 && lb != la)
+    ground = hblend(ground, mat(lb, wp, sc * 1.3, far), clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0));
+  if (w2 > 0.01 && id2 != id1) {
+    float la2, lb2, mixB2, isF2; vec3 can2;
+    classMat(id2, la2, lb2, mixB2, can2, isF2);
+    vec4 g2 = mat(la2, wp, sc * 1.15, far);
+    if (mixB2 > 0.01 && lb2 != la2)
+      g2 = hblend(g2, mat(lb2, wp, sc * 1.3, far), clamp(mixB2 + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0));
+    float t = clamp(w2 + (fbm3(wp / 6.0) - 0.5) * 0.35, 0.0, 1.0);
+    ground = hblend(ground, g2, t);
+    isForest = mix(isForest, isF2, t);
+    canopy = mix(canopy, can2, t);
   }
 
-  // Snow above ~3500 m when no land cover says otherwise; rock on steep slopes and high ridges.
-  float rockT = smoothstep(0.17, 0.30, slope + (fbm3(wp / 7.0) - 0.5) * 0.12);
+  // ---- ground engine: terrain features from the 1 m elevation decide the local material,
+  // land cover above only sets the regional base. Each rule is height-blended in. ----
+  vec4 F = texture2D(uFeat, vUv * uReliefXf.zw + uReliefXf.xy);
+  float slopeDeg = F.r * 70.0;
+  float tpiS = (F.g - 0.5) * 6.0;     // metres, ~4 m scale: banks, rills, rock steps
+  float tpiL = (F.b - 0.5) * 40.0;    // metres, ~40 m scale: ridges (+) vs gullies (-)
+  float wa = F.a;
+  float nz = fbm3(wp / 9.0) - 0.5;
+  float concave = smoothstep(1.0, 6.0, -tpiL + nz * 2.0);
+  float convex = smoothstep(1.5, 8.0, tpiL + nz * 2.0);
+
+  // gullies and hollows: darker, damper soil and more vegetation
+  if (concave > 0.01) {
+    float gl = pick(FOREST, GRASS);
+    ground = hblend(ground, mat(gl, wp, 2.4, far), concave * 0.55);
+  }
+  // ridges and spurs: thin soil, gravel
+  if (convex > 0.01) ground = hblend(ground, mat(GRAVEL, wp, 2.0, far), convex * mix(0.35, 0.6, uArid));
+  // talus: moderate slopes below steep ground collect loose rock
+  float talus = smoothstep(20.0, 30.0, slopeDeg + nz * 6.0) * smoothstep(0.0, 2.0, -tpiS + 0.5);
+  if (talus > 0.01) ground = hblend(ground, mat(GRAVEL, wp, 1.6, far), talus * 0.7);
+  // cliffs and rock steps
+  float rockT = max(smoothstep(32.0, 42.0, slopeDeg + nz * 8.0),
+                    smoothstep(22.0, 32.0, slopeDeg + nz * 8.0) * max(convex, smoothstep(0.4, 1.5, tpiS)));
+  if (F.r < 0.001 && F.g == 0.5) rockT = smoothstep(0.17, 0.30, slope + nz * 0.12); // no feature data
   rockT = max(rockT, smoothstep(3500.0, 3900.0, elev) * 0.7);
   if (rockT > 0.001) ground = hblend(ground, mat(ROCK, wp, 3.5, far), rockT);
+
+  // shores: wet sand right at the water, sand bars on low flat ground, then riparian soil
+  float prox = wa < 0.85 ? wa / 0.79 : 0.0;   // 1 at the waterline, 0 at 30 m
+  if (prox > 0.01) {
+    // sand within a few metres of the waterline on low, gentle ground (bars, beaches); steep cut banks stay soil
+    float bar = smoothstep(0.72, 0.9, prox + nz * 0.15) * (1.0 - smoothstep(6.0, 14.0, slopeDeg)) * (1.0 - smoothstep(0.3, 1.5, tpiL));
+    ground = hblend(ground, mat(SAND, wp, 1.6, far), bar);
+    isForest *= 1.0 - smoothstep(0.8, 0.95, prox);
+  }
   vec3 alb = toLin(ground.rgb);
+  float wet = smoothstep(0.9, 0.99, prox + nz * 0.05);
+  alb *= 1.0 - wet * 0.35;
 
   // Forests: from eye level you see the floor; from a distance the canopy colour takes over.
-  float canopyT = isForest * smoothstep(25.0, 250.0, dist) * (1.0 - rockT * 0.8);
+  float canopyT = isForest * smoothstep(25.0, 250.0, dist) * (1.0 - rockT * 0.8) * (1.0 - convex * 0.4);
   if (canopyT > 0.001) {
     float crown = mat(CANOPY, wp, 14.0, far).r;
     vec3 can = toLin(canopy) * mix(crown * 1.5, 0.9, smoothstep(2000.0, 8000.0, dist)) * (0.85 + 0.3 * fbm3(wp / 60.0));
@@ -200,14 +267,16 @@ void main() {
   // Larger-scale tonal variation so open ground isn't uniform from the air.
   alb *= 0.88 + 0.24 * fbm3(wp / 180.0);
 
-  // ---- water: USGS hydrography where available, else land cover water, else sea ----
+  // ---- water: the lidar's hydro-flattened sheet gives the exact shoreline near the viewer;
+  // far tiles (no lidar) use hydrography / land cover. ----
+  float lcWater = (id1 == 8.0 ? 1.0 - w2 : 0.0) + (id2 == 8.0 && id1 != 8.0 ? w2 : 0.0);
   float water = 0.0;
-  if (uHasWater > 0.5) {
-    float wm = texture2D(uWater, vUv * uWaterXf.zw + uWaterXf.xy).r;
-    water = smoothstep(0.45, 0.6, wm + (vnoise(wp / 1.7) - 0.5) * 0.08);
-    float bank = smoothstep(0.08, 0.45, wm) * (1.0 - water);
-    if (bank > 0.001) alb = mix(alb, toLin(mat(GRAVEL, wp, 1.8, far).rgb) * 0.75, bank * 0.8); // wet bank
-  } else if (id == 8.0) water = 1.0;
+  if (uLidar > 0.5) water = smoothstep(0.86, 0.97, wa);
+  else {
+    float maybe = lcWater;
+    if (uHasWater > 0.5) maybe = max(maybe, texture2D(uWater, vUv * uWaterXf.zw + uWaterXf.xy).r);
+    water = smoothstep(0.35, 0.65, maybe);
+  }
   water = max(water, smoothstep(0.3, 0.7, vSea));
 
   // ---- lighting (linear) ----
@@ -221,7 +290,7 @@ void main() {
     vec3 V = normalize(-vView);
     vec3 wn = normalize(up + (east * (vnoise(wp / 1.3) - 0.5) + north * (vnoise(wp / 1.3 + 9.0) - 0.5)) * 0.06 * (1.0 - smoothstep(30.0, 300.0, dist)));
     float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(V, wn), 0.0, 1.0), 5.0);
-    vec3 body = vec3(0.035, 0.055, 0.05);
+    vec3 body = mix(vec3(0.035, 0.055, 0.05), vec3(0.15, 0.11, 0.065), uArid); // silty brown rivers in the arid West
     vec3 skyR = mix(toLin(uHaze), vec3(0.25, 0.40, 0.65), 0.4);
     vec3 wc = mix(body * (0.6 + 0.4 * max(dot(up, uSun), 0.0)) * 2.0, skyR, fres);
     vec3 Rv = reflect(-V, wn);

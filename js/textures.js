@@ -130,15 +130,22 @@ const GEN = {
   },
   desertSoil(n, r) {
     const pebbles = scatter(r, 60, 0.003, 0.009);
-    const bushes = scatter(r, 9, 0.025, 0.05);
+    const bushes = scatter(r, 8, 0.012, 0.045);
     return layer((u, v, i) => {
       const patch = fbm(n, u, v, 4, 4);
       const grain = n(u * 512, v * 512, 512);
-      let c = mix3([0.60, 0.50, 0.38], [0.72, 0.62, 0.48], patch);
+      let c = mix3([0.55, 0.48, 0.40], [0.68, 0.60, 0.50], patch);
       const p = pebbles.grid[i];
       c = mix3(c, mix3([0.48, 0.42, 0.36], [0.70, 0.64, 0.56], pebbles.tone[i]), p * 0.85);
-      const b = sstep(0.2, 0.6, bushes.grid[i] * (0.6 + 0.4 * n(u * 128, v * 128, 128)));
-      c = mix3(c, [0.36, 0.38, 0.24], b * 0.85); // sparse shrubs (sage, creosote)
+      // sparse shrubs (sage, chamisa, creosote): ragged twiggy outlines, grey-green, a shadow at the base
+      const rag = 0.35 + 0.9 * fbm(n, u, v, 96, 3);
+      const bm = bushes.grid[i] * rag;
+      const b = sstep(0.25, 0.55, bm);
+      const shadow = sstep(0.05, 0.25, bm) * (1 - b);
+      const t = bushes.tone[i];
+      c = mix3(c, mix3(c, [0.38, 0.34, 0.28], 0.5), shadow * 0.6);
+      const leaf = mix3([0.40, 0.42, 0.33], [0.55, 0.55, 0.44], t);
+      c = mix3(c, mix3(leaf, [0.30, 0.31, 0.24], n(u * 256, v * 256, 256) * 0.6), b * 0.9);
       const k = 0.9 + grain * 0.14;
       return [c[0] * k, c[1] * k, c[2] * k, 0.25 + p * 0.3 + b * 0.45];
     });

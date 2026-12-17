@@ -5,7 +5,7 @@ self.onmessage = async (e) => {
   try {
     const v = await LOADERS[src](z, x, y);
     const transfer = [];
-    if (v) for (const k of ['data', 'relief']) if (v[k]?.buffer) transfer.push(v[k].buffer);
+    if (v) for (const k of ['data', 'relief', 'feat']) if (v[k]?.buffer) transfer.push(v[k].buffer);
     self.postMessage({ id, value: v }, transfer);
   } catch (err) {
     self.postMessage({ id, error: String(err?.message || err) });

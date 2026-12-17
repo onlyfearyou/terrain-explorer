@@ -115,7 +115,7 @@ export class DataStore {
       if (this.cache.size <= target) break;
       if (/^t\/[0-3]\//.test(k)) continue; // keep coarse world tiles
       const v = this.cache.get(k).value;
-      v?.tex?.dispose(); v?.reliefTex?.dispose();
+      v?.tex?.dispose(); v?.reliefTex?.dispose(); v?.featTex?.dispose();
       this.cache.delete(k);
     }
   }

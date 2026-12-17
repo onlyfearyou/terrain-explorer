@@ -154,6 +154,70 @@ async function fetchRetry(url, signal, tries = 2, ms = 25000) {
   throw last;
 }
 
+// ---------- terrain features for the ground engine ----------
+// Per pixel (RGBA8): R slope (0-70 deg), G small-scale relief (TPI, +-3 m within ~4 m: banks,
+// rills, rock steps), B large-scale relief (TPI, +-20 m within ~40 m: ridges vs gullies),
+// A water: 255 = water surface, 1-200 = proximity to water within ~30 m, 0 = dry land.
+// Water comes from the lidar itself: 3DEP is hydro-flattened, so water is a perfectly smooth sheet.
+function boxMean(h, W, H) {
+  const I = new Float64Array((W + 1) * (H + 1));
+  for (let j = 0; j < H; j++) {
+    let row = 0;
+    for (let i = 0; i < W; i++) { row += h[j * W + i]; I[(j + 1) * (W + 1) + i + 1] = I[j * (W + 1) + i + 1] + row; }
+  }
+  return (i, j, r) => {
+    const x0 = Math.max(0, i - r), y0 = Math.max(0, j - r), x1 = Math.min(W, i + r + 1), y1 = Math.min(H, j + r + 1);
+    return (I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+  };
+}
+export function terrainFeatures(h, W, H, px, lidar) {
+  const out = new Uint8Array(W * H * 4);
+  const at = (i, j) => h[Math.min(Math.max(j, 0), H - 1) * W + Math.min(Math.max(i, 0), W - 1)];
+  const mean = boxMean(h, W, H);
+  const rS = Math.max(1, Math.round(4 / px)), rL = Math.min(64, Math.max(2, Math.round(40 / px)));
+  let lapMean = null;
+  if (lidar && px < 6) {
+    const lap = new Float32Array(W * H);
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++)
+      lap[j * W + i] = Math.abs(4 * at(i, j) - at(i - 1, j) - at(i + 1, j) - at(i, j - 1) - at(i, j + 1));
+    lapMean = boxMean(lap, W, H);
+  }
+  const water = new Uint8Array(W * H);
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    const k = j * W + i, c = h[k];
+    const gx = (at(i + 1, j) - at(i - 1, j)) / (2 * px), gy = (at(i, j + 1) - at(i, j - 1)) / (2 * px);
+    const deg = Math.atan(Math.hypot(gx, gy)) * 57.2958;
+    out[k * 4] = Math.min(255, deg / 70 * 255);
+    out[k * 4 + 1] = Math.max(0, Math.min(255, 128 + (c - mean(i, j, rS)) / 3 * 127));
+    out[k * 4 + 2] = Math.max(0, Math.min(255, 128 + (c - mean(i, j, rL)) / 20 * 127));
+    if (lapMean && deg < 1.5 && lapMean(i, j, 4) < 0.006) water[k] = 1;
+  }
+  // Drop tiny smooth patches (roofs, pads, isolated flat cells): keep water with enough smooth neighbours.
+  if (lapMean) {
+    const wm = boxMean(Float32Array.from(water), W, H), r = Math.max(2, Math.round(6 / px));
+    for (let k = 0; k < W * H; k++) if (water[k] && wm(k % W, (k / W) | 0, r) < 0.6) water[k] = 2;
+    for (let k = 0; k < W * H; k++) if (water[k] === 2) water[k] = 0;
+  }
+  // Distance to water (two-pass chamfer, metres) for the shore band.
+  const d = new Float32Array(W * H).fill(1e9);
+  for (let k = 0; k < W * H; k++) if (water[k]) d[k] = 0;
+  const D = px, Dd = px * 1.4142;
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    const k = j * W + i; let v = d[k];
+    if (i > 0) v = Math.min(v, d[k - 1] + D);
+    if (j > 0) { v = Math.min(v, d[k - W] + D); if (i > 0) v = Math.min(v, d[k - W - 1] + Dd); if (i < W - 1) v = Math.min(v, d[k - W + 1] + Dd); }
+    d[k] = v;
+  }
+  for (let j = H - 1; j >= 0; j--) for (let i = W - 1; i >= 0; i--) {
+    const k = j * W + i; let v = d[k];
+    if (i < W - 1) v = Math.min(v, d[k + 1] + D);
+    if (j < H - 1) { v = Math.min(v, d[k + W] + D); if (i < W - 1) v = Math.min(v, d[k + W + 1] + Dd); if (i > 0) v = Math.min(v, d[k + W - 1] + Dd); }
+    d[k] = v;
+  }
+  for (let k = 0; k < W * H; k++) out[k * 4 + 3] = water[k] ? 255 : d[k] < 30 ? Math.max(1, Math.round(200 * (1 - d[k] / 30))) : 0;
+  return out;
+}
+
 async function loadTerrarium(z, x, y, signal) {
   const r = await fetchRetry(TERRARIUM(z, x, y), signal);
   if (!r.ok) throw new Error('http ' + r.status);
@@ -165,8 +229,10 @@ async function loadTerrarium(z, x, y, signal) {
     h[i] = v; if (v < mn) mn = v; if (v > mx) mx = v;
   }
   // Terrarium samples are pixel centres.
+  const tileW = (2 * Math.PI * radiiAt(tileLat(y + 0.5, z)).perLon) / 2 ** z;
   return { kind: 'terrarium', w: img.width, h: img.height, data: h, min: mn, max: mx, centers: true,
-    relief: reliefMap(h, img.width, img.height, z, x, y, true) };
+    relief: reliefMap(h, img.width, img.height, z, x, y, true),
+    feat: terrainFeatures(h, img.width, img.height, tileW / img.width, false) };
 }
 
 // USGS elevation is fetched in 4x4-tile blocks (one 1027 px export) and split per tile.
@@ -180,7 +246,13 @@ function usgsBlock(z, bx, by) {
     p = (async () => {
       const [L, r] = await Promise.all([lerc(), fetchRetry(USGS(z, bx * USGS_BLOCK, by * USGS_BLOCK, USGS_BLOCK), null)]);
       const pb = L.decode(await r.arrayBuffer());
-      return { W: pb.width, px: pb.pixels[0], mask: pb.mask };
+      const W = pb.width, px = pb.pixels[0], hb = new Float32Array(W * W);
+      let lo = Infinity;
+      for (let i = 0; i < W * W; i++) { const v = px[i]; if ((!pb.mask || pb.mask[i]) && v > -500 && v < 9000 && v < lo) lo = v; }
+      for (let i = 0; i < W * W; i++) { const v = px[i]; hb[i] = (!pb.mask || pb.mask[i]) && v > -500 && v < 9000 ? v : lo; }
+      const tileW = (2 * Math.PI * radiiAt(tileLat(by * USGS_BLOCK + 2, z)).perLon) / 2 ** z;
+      // Features over the whole block, so neighbouring tiles inside it see each other's terrain.
+      return { W, px, mask: pb.mask, feat: terrainFeatures(hb, W, W, tileW / 256, true) };
     })();
     p.catch(() => usgsBlocks.delete(key));
     usgsBlocks.set(key, p);
@@ -207,12 +279,14 @@ async function loadUsgs(z, x, y, signal) {
   // Relief from the padded grid (true slopes at the edges), then crop to the 257 on-grid samples.
   const G = W - 2;
   const reliefFull = reliefMap(out, W, W, z, x, y, false, 256 / (W - 1));
-  const data = new Float32Array(G * G), relief = new Uint8Array(G * G * 4);
+  const data = new Float32Array(G * G), relief = new Uint8Array(G * G * 4), feat = new Uint8Array(G * G * 4);
   for (let j = 0; j < G; j++) {
     data.set(out.subarray((j + 1) * W + 1, (j + 1) * W + 1 + G), j * G);
     relief.set(reliefFull.subarray(((j + 1) * W + 1) * 4, ((j + 1) * W + 1 + G) * 4), j * G * 4);
+    const b0 = ((oy + j + 1) * bk.W + ox + 1) * 4;
+    feat.set(bk.feat.subarray(b0, b0 + G * 4), j * G * 4);
   }
-  return { kind: 'usgs', w: G, h: G, data, min: mn, max: mx, centers: false, relief };
+  return { kind: 'usgs', w: G, h: G, data, min: mn, max: mx, centers: false, relief, feat };
 }
 
 const lcState = { wcFail: 0, wcOk: 0, last: null };

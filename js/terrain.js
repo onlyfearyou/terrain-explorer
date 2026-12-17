@@ -95,6 +95,8 @@ export class Terrain {
     this.dummyLc.needsUpdate = true;
     this.dummyRelief = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
     this.dummyRelief.needsUpdate = true;
+    this.dummyFeat = new THREE.DataTexture(new Uint8Array([0, 128, 128, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.dummyFeat.needsUpdate = true;
   }
   initMaterials() { if (!this.uniforms.uMat.value) this.uniforms.uMat.value = makeMaterialTextures(); }
 
@@ -211,7 +213,7 @@ export class Terrain {
     this.camUnit = [camEcef[0] / cl, camEcef[1] / cl, camEcef[2] / cl];
     this.frameStart = performance.now();
     this.wants = 0; this.wantsNear = 0;
-    this.nearRadius = Math.max(1500, Math.min(this.camAlt * 3, 60000));
+    this.nearRadius = Math.max(5000, Math.min(this.camAlt * 4, 60000));
     for (const m of this.visible) m.visible = false;
     this.visible.length = 0;
     for (const r of this.roots) this.visit(r);
@@ -270,7 +272,7 @@ export class Terrain {
     const vis = this.isVisible(n);
     if (!vis && !this.near(n)) return;
     const err = this.screenError(n);
-    const tau = vis || len(sub(this.camEcef, n.center)) - n.radius < 400 ? this.tau : this.tau * 1.6;
+    const tau = this.tau; // same detail off screen near the viewer, so turning never swaps tiles
     if (!n.ready) { this.load(n, vis ? err : err * 0.3); this.prefetch(n, err, tau, vis, 4); return; }
     if (n.z < this.maxZ && err > tau) {
       if (!n.children) {
@@ -452,6 +454,8 @@ export class Terrain {
         uLcSize: { value: new THREE.Vector2(1, 1) },
         uHasLc: { value: 0 },
         uRelief: { value: this.reliefTex(v) },
+        uFeat: { value: this.featTex(v) },
+        uLidar: { value: s.src === 'u' ? 1 : 0 },
         uReliefXf: { value: this.reliefXf(v, u0, t0, us) },
         uWater: { value: this.dummyLc },
         uWaterXf: { value: new THREE.Vector4(0, 0, 1, 1) },
@@ -480,10 +484,20 @@ export class Terrain {
     if (!v.reliefTex) {
       const t = new THREE.DataTexture(v.relief, v.w, v.h, THREE.RGBAFormat, THREE.UnsignedByteType);
       t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
-      t.flipY = false; t.needsUpdate = true;
+      t.flipY = false; t.needsUpdate = true; this.renderer?.initTexture(t); // upload now, not on first view
       v.reliefTex = t;
     }
     return v.reliefTex;
+  }
+  featTex(v) {
+    if (!v.feat) return this.dummyFeat;
+    if (!v.featTex) {
+      const t = new THREE.DataTexture(v.feat, v.w, v.h, THREE.RGBAFormat, THREE.UnsignedByteType);
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+      t.flipY = false; t.needsUpdate = true; this.renderer?.initTexture(t);
+      v.featTex = t;
+    }
+    return v.featTex;
   }
   reliefXf(v, u0, t0, us) {
     if (v.centers) return new THREE.Vector4(u0, t0, us, us);
@@ -508,7 +522,7 @@ export class Terrain {
     if (!v.tex) {
       const t = new THREE.DataTexture(v.data, v.w, v.h, THREE.RedFormat, THREE.UnsignedByteType);
       t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
-      t.flipY = false; t.needsUpdate = true;
+      t.flipY = false; t.needsUpdate = true; this.renderer?.initTexture(t); // upload now, not on first view
       v.tex = t;
     }
     const sc = 2 ** (n.z - z), u = n.mesh.material.uniforms;
@@ -539,7 +553,7 @@ export class Terrain {
       const v = e.value;
       const t = new THREE.DataTexture(v.data, v.w, v.h, THREE.RedFormat, THREE.UnsignedByteType);
       t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.flipY = false;
-      t.needsUpdate = true;
+      t.needsUpdate = true; this.renderer?.initTexture(t);
       v.tex = t;
     }
     const sc = 2 ** (n.z - z);
