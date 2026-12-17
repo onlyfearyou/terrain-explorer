@@ -3,31 +3,20 @@
 const o = document.getElementById('o'); const L = []; const log = (s) => { L.push(s); o.textContent = L.join('\n'); };
 const gl = document.createElement('canvas').getContext('webgl2'); log('webgl2: ' + !!gl);
 const tests = {
-  terrarium: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/10/193/402.png',
-  usgs: 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=-12483000,4307000,-12482700,4307300&bboxSR=3857&imageSR=3857&size=257,257&format=lerc&pixelType=F32&interpolation=RSP_BilinearInterpolation&noData=-9999&f=image',
-  worldcover: 'https://services.terrascope.be/wmts/v2?layer=WORLDCOVER_2021_MAP&style=default&tilematrixset=EPSG:3857&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image/png&TileMatrix=EPSG:3857:12&TileCol=771&TileRow=1609',
-  openfreemap: 'https://tiles.openfreemap.org/styles/liberty',
-  nominatim: 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=us&q=Grand%20Canyon',
-  esri_geocode: 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?f=json&countryCode=USA&maxLocations=2&outFields=LongLabel&SingleLine=Grand%20Canyon',
-  photon: 'https://photon.komoot.io/api/?q=Grand%20Canyon&limit=1',
-  esri_lulc: 'https://ic.imagery1.arcgis.com/arcgis/rest/services/Sentinel2_10m_LandCover/ImageServer/exportImage?bbox=-12483000,4307000,-12473000,4317000&bboxSR=3857&imageSR=3857&size=256,256&format=png&f=image',
-  esri_nlcd: 'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms?service=WMS&version=1.1.1&request=GetMap&layers=NLCD_2021_Land_Cover_L48&styles=&srs=EPSG:3857&bbox=-12483000,4307000,-12473000,4317000&width=256&height=256&format=image/png',
-  worldcover_s3: 'https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_N36W114_Map.tif',
-  esri_landcover_tiles: 'https://tiledimageservices.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/Esri_2020_Land_Cover_V2/ImageServer?f=json',
+  usgs_img_tile: 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/16/25976/13457',
+  usgs_img_json: 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer?f=json',
+  esri_img_tile: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/17/51952/26914',
+  naip_export: 'https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=-11850000,4180000,-11849500,4180500&bboxSR=3857&imageSR=3857&size=256,256&format=jpg&f=image',
+  nhd_json: 'https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer?f=json',
+  nhd_export: 'https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/export?bbox=-11865000,4170000,-11855000,4180000&bboxSR=3857&imageSR=3857&size=256,256&format=png32&transparent=true&f=image',
+  overpass: 'https://overpass-api.de/api/interpreter?data=[out:json];way(35.08,-106.68,35.09,-106.67)[natural=water];out%20ids;',
 };
 for (const [k, u] of Object.entries(tests)) {
-  try { const t = performance.now(); const r = await fetch(u, { mode: 'cors', headers: k==='worldcover_s3'?{Range:'bytes=0-1023'}:{} }); const b = await r.arrayBuffer();
+  try { const t = performance.now(); const r = await fetch(u, { mode: 'cors', headers: k==='worldcover_s3'?{Range:'bytes=0-1023'}:{} }); const b = await r.arrayBuffer(); if (/json/.test(r.headers.get('content-type')||'')) { const t = new TextDecoder().decode(b); const j = JSON.parse(t); if (j.layers) log('  layers: ' + j.layers.map(l => l.id + ' ' + l.name).join(', ')); if (j.tileInfo) log('  lods: ' + j.tileInfo.lods.length + ' maxScaleLevel ' + j.tileInfo.lods.at(-1).level); }
     log(`${k}: HTTP ${r.status} ${r.headers.get('content-type')} ${b.byteLength} bytes ${Math.round(performance.now() - t)} ms`);
     if (k === 'usgs' && r.ok) { const Lc = await import('./js/vendor/LercDecode.es.js'); await Lc.load({ locateFile: f => './js/vendor/' + f }); const pb = Lc.decode(b); const px = pb.pixels[0]; let mn = 1e9, mx = -1e9; for (const v of px) { if (v > -500) { mn = Math.min(mn, v); mx = Math.max(mx, v); } } log(`  usgs decoded ${pb.width}x${pb.height} min ${mn.toFixed(2)} max ${mx.toFixed(2)}`); }
-    if ((k === 'worldcover' || k === 'esri_lulc' || k === 'esri_nlcd') && r.ok && /image/.test(r.headers.get('content-type'))) { const bmp = await createImageBitmap(new Blob([b])); const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d'); c.drawImage(bmp, 0, 0); const d = c.getImageData(0, 0, bmp.width, bmp.height).data; const cols = new Map(); for (let i = 0; i < d.length; i += 4) { const key = d[i] + ',' + d[i+1] + ',' + d[i+2] + ',' + d[i+3]; cols.set(key, (cols.get(key) || 0) + 1); } log('  worldcover colours: ' + [...cols].sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => x.join(' x')).join(' | ')); }
+    if (r.ok && /image/.test(r.headers.get('content-type'))) { const bmp = await createImageBitmap(new Blob([b])); const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d'); c.drawImage(bmp, 0, 0); const d = c.getImageData(0, 0, bmp.width, bmp.height).data; const cols = new Map(); for (let i = 0; i < d.length; i += 4) { const key = d[i] + ',' + d[i+1] + ',' + d[i+2] + ',' + d[i+3]; cols.set(key, (cols.get(key) || 0) + 1); } log('  worldcover colours: ' + [...cols].sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => x.join(' x')).join(' | ')); }
   } catch (e) { log(`${k}: FAILED ${e.message}`); }
 }
-const { DataStore, lcProvider } = await import('./js/data.js');
-const st = new DataStore();
-await new Promise((res) => { st.onLoad = () => { const e = st.cache.get('l/12/771/1609'); if (e && e.state !== 'loading') res(); }; st.request('l', 12, 771, 1609, 1); st.pump(); });
-const e = st.cache.get('l/12/771/1609');
-if (e.state === 'ready') { const h = {}; for (const c of e.value.data) h[c] = (h[c] || 0) + 1; log('app landcover via ' + lcProvider() + ': classes ' + JSON.stringify(h)); } else log('app landcover failed');
-const { search } = await import('./js/picker.js');
-try { const r = await search('Half Dome'); log('app search: ' + r.slice(0, 2).map(x => x.name + ' ' + x.lat.toFixed(3) + ',' + x.lon.toFixed(3)).join(' | ')); } catch (err) { log('app search failed ' + err.message); }
 log('done');
 </script></body></html>
