@@ -312,7 +312,8 @@ export class Viewer {
     const fwd = [0, 1, 2].map((i) => cp * (fe * E.e[i] + fn * E.n[i]) + sp * E.u[i]);
     this.camera.near = 0.05;
     const drawn = this.terrain.meshHeightAt(w.lat, w.lon);
-    const eye = Math.max(w.feet + EYE, drawn != null ? drawn + 0.6 : -1e9);
+    // Stay above the drawn surface, but never jump far up onto a coarse placeholder tile.
+    const eye = Math.max(w.feet + EYE, drawn != null && drawn < w.feet + 15 ? drawn + 0.6 : -1e9);
     this.groundH = w.feet; this.agl = EYE;
     this.ui.coords(w.lat, w.lon);
     return this.orient(llhToEcef(w.lat, w.lon, eye), fwd, E.u, 0);

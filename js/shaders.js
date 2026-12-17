@@ -61,6 +61,7 @@ uniform float uUseLc;
 uniform sampler2D uRelief;
 uniform sampler2D uFeat;
 uniform float uLidar;
+uniform vec4 uSkip; // quadrants of this tile already drawn by finer tiles
 uniform vec4 uReliefXf;
 uniform sampler2D uWater;
 uniform vec4 uWaterXf;
@@ -145,6 +146,11 @@ vec4 hblend(vec4 a, vec4 b, float t) {
 
 void main() {
   #include <logdepthbuf_fragment>
+  {
+    float qx = step(0.5, vUv.x), qy = step(0.5, vUv.y);
+    float skip = mix(mix(uSkip.x, uSkip.y, qx), mix(uSkip.z, uSkip.w, qx), qy);
+    if (skip > 0.5) discard;
+  }
   float dist = length(vView);
   vec3 up = normalize(vUp);
   vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), up));

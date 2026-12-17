@@ -3,8 +3,10 @@
 // family and leaf colour come from the LANDFIRE 30 m vegetation map and today's date.
 import * as THREE from 'three';
 import { llhToEcef, enu, lonToTileX, latToTileY, D2R, A } from './geo.js';
+import { makeAtlas, CELLS } from './treesprites.js';
 
 const TREE_Z = 16;
+const TMP_C = new THREE.Color();
 const RANGE = 1;           // tiles around the viewer's tile (3 x 3 z16 tiles, ~1.8 km across)
 const MAX_ALT = 1500;      // metres above ground; higher up the ground shader's canopy colour takes over
 
@@ -90,19 +92,18 @@ export class Trees {
     this.tiles = new Map(); // key -> {group, data, offset, ready}
     this.geos = {};
     for (const k of new Set(Object.values(SHAPE))) this.geos[k] = crownGeo(k);
-    this.mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-    // Bare winter crowns: see-through twigs (dithered, so no sorting cost).
-    this.bareMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, transparent: false, alphaHash: true, opacity: 0.75 });
-    // The renderer outputs linear values (the terrain shader does its own tone mapping and gamma),
-    // so the tree materials apply the same curve.
-    const gammaFix = (sh) => {
-      sh.fragmentShader = sh.fragmentShader.replace('#include <colorspace_fragment>',
-        '#include <colorspace_fragment>\n  gl_FragColor.rgb = gl_FragColor.rgb / (1.0 + gl_FragColor.rgb * 0.35);\n  gl_FragColor.rgb = sqrt(max(gl_FragColor.rgb, 0.0));');
-    };
-    this.mat.onBeforeCompile = gammaFix; this.bareMat.onBeforeCompile = gammaFix;
     this.ptsMat = new THREE.PointsMaterial({ size: 2.5, sizeAttenuation: false, vertexColors: true });
     this.showData = false;
     this.season = season();
+    this.atlas = makeAtlas(this.season);
+    this.spriteMat = new THREE.ShaderMaterial({
+      uniforms: { uAtlas: { value: this.atlas.tex }, uCols: { value: this.atlas.cols }, uSideV: { value: this.atlas.sideV } },
+      vertexShader: SPRITE_VS, fragmentShader: SPRITE_FS, alphaToCoverage: true, side: THREE.DoubleSide,
+    });
+    this.topMat = new THREE.ShaderMaterial({
+      uniforms: this.spriteMat.uniforms, defines: { TOP: 1 },
+      vertexShader: SPRITE_VS, fragmentShader: SPRITE_FS, alphaToCoverage: true, side: THREE.DoubleSide,
+    });
     this.info = null;
     this.hemi = new THREE.HemisphereLight(0xbcd2f0, 0x6b5a45, 1.1);
     this.sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
@@ -195,45 +196,46 @@ export class Trees {
     root.matrixAutoUpdate = true;
     t.root = root; t.meshes = [];
     const tr = v.trees, n = tr.length / 7;
-    const byShape = {};
-    const bareNow = this.season === 'winter';
-    for (let i = 0; i < n; i++) {
-      const f = tr[i * 7 + 5], bare = bareNow && !tr[i * 7 + 6] && DECIDUOUS.has(f);
-      const s = (SHAPE[f] || 'broad') + (bare ? ':bare' : '');
-      (byShape[s] ||= []).push(i);
+    // Billboards: one camera-facing quad per tree (side view) plus a horizontal crown disc (seen from above).
+    const n2 = tr.length / 7;
+    const bpos = new Float32Array(n2 * 3), size = new Float32Array(n2 * 2), cell = new Float32Array(n2 * 2);
+    const winter = this.season === 'winter';
+    for (let i = 0; i < n2; i++) {
+      const o = i * 7, h = tr[o + 3], cr = tr[o + 4], form = tr[o + 5], ever = tr[o + 6];
+      const seed = Math.sin(i * 12.9898 + v.cx * 0.001) * 43758.5453, r1 = seed - Math.floor(seed);
+      bpos[i * 3] = tr[o] * k; bpos[i * 3 + 1] = tr[o + 2] + off - refH - 0.15; bpos[i * 3 + 2] = -tr[o + 1] * k;
+      const bare = winter && !ever && DECIDUOUS.has(form);
+      let c = CELLS.broad;
+      if (form === 5) c = CELLS.fir; else if (form === 4) c = CELLS.pine; else if (form === 6) c = CELLS.juniper;
+      else if (form === 8) c = bare ? CELLS.bareShrub : CELLS.shrub; else if (form === 9) c = CELLS.shrub;
+      else if (form === 2 || form === 7) c = bare ? CELLS.bare : CELLS.gold;
+      else c = bare ? CELLS.bare : CELLS.broad;
+      // sprite width: conifers are painted narrow inside their cell, so they get the crown diameter as is
+      size[i * 2] = Math.max(cr * 2.1, h * 0.25) * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h; // random mirror so neighbours differ
+      cell[i * 2] = c; cell[i * 2 + 1] = 0.85 + r1 * 0.3; // tint jitter
     }
-    const M = new THREE.Matrix4(), q = new THREE.Quaternion(), S = new THREE.Vector3(), P = new THREE.Vector3(), C = new THREE.Color();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    for (const s in byShape) {
-      const ids = byShape[s];
-      const [shape, bare] = s.split(':');
-      const im = new THREE.InstancedMesh(this.geos[shape], bare ? this.bareMat : this.mat, ids.length);
-      ids.forEach((i, j) => {
-        const o = i * 7, h = tr[o + 3], cr = tr[o + 4], form = tr[o + 5], ever = tr[o + 6];
-        const seed = Math.sin(i * 12.9898 + v.cx * 0.001) * 43758.5453; const r1 = seed - Math.floor(seed);
-        P.set(tr[o] * k, tr[o + 2] + off - refH - 0.1, -tr[o + 1] * k);
-        q.setFromAxisAngle(yAxis, r1 * Math.PI * 2);
-        S.set(cr, h, cr);
-        M.compose(P, q, S);
-        im.setMatrixAt(j, M);
-        const c = leafColour(form, ever, this.season);
-        const jit = 0.85 + r1 * 0.3;
-        C.setRGB(c[0] * jit, c[1] * jit, c[2] * jit, THREE.SRGBColorSpace);
-        im.setColorAt(j, C);
-      });
-      im.instanceMatrix.needsUpdate = true;
-      if (im.instanceColor) im.instanceColor.needsUpdate = true;
-      im.frustumCulled = false;
-      im.visible = !this.showData;
-      root.add(im); t.meshes.push(im);
-    }
+    const mk = (mat, top) => {
+      const g = new THREE.InstancedBufferGeometry();
+      const quad = top ? new Float32Array([-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5]) : new Float32Array([-0.5, 0, 0, 0.5, 0, 0, 0.5, 1, 0, -0.5, 1, 0]);
+      g.setAttribute('position', new THREE.BufferAttribute(quad, 3));
+      g.setIndex([0, 1, 2, 0, 2, 3]);
+      g.setAttribute('iPos', new THREE.InstancedBufferAttribute(bpos, 3));
+      g.setAttribute('iSize', new THREE.InstancedBufferAttribute(size, 2));
+      g.setAttribute('iCell', new THREE.InstancedBufferAttribute(cell, 2));
+      g.instanceCount = n2;
+      const m = new THREE.Mesh(g, mat);
+      m.frustumCulled = false; m.visible = !this.showData;
+      root.add(m); t.meshes.push(m);
+    };
+    mk(this.spriteMat, false);
+    mk(this.topMat, true);
     // Data overlay: the raw vegetation returns, coloured by measured height above ground.
     const p = v.pts, np = p.length / 4;
     const pos = new Float32Array(np * 3), col = new Float32Array(np * 3);
     for (let i = 0; i < np; i++) {
       pos[i * 3] = p[i * 4] * k; pos[i * 3 + 1] = p[i * 4 + 2] + p[i * 4 + 3] + off - refH; pos[i * 3 + 2] = -p[i * 4 + 1] * k;
       const hn = Math.min(1, p[i * 4 + 3] / 30);
-      C.setHSL(0.66 - hn * 0.66, 0.9, 0.5);
+      const C = TMP_C.setHSL(0.66 - hn * 0.66, 0.9, 0.5);
       col[i * 3] = C.r; col[i * 3 + 1] = C.g; col[i * 3 + 2] = C.b;
     }
     const g = new THREE.BufferGeometry();
@@ -247,7 +249,59 @@ export class Trees {
   }
 
   dispose(key, t) {
-    if (t.root) { this.group.remove(t.root); t.points?.geometry.dispose(); for (const m of t.meshes) m.dispose(); }
+    if (t.root) { this.group.remove(t.root); t.points?.geometry.dispose(); for (const m of t.meshes) m.geometry.dispose(); }
     this.tiles.delete(key);
   }
 }
+
+const SPRITE_VS = /* glsl */`
+attribute vec3 iPos;
+attribute vec2 iSize;
+attribute vec2 iCell;
+uniform float uCols;
+uniform float uSideV;
+varying vec2 vUv;
+varying float vTint;
+varying float vFade;
+#include <common>
+#include <logdepthbuf_pars_vertex>
+void main() {
+  vec3 camL = (inverse(modelMatrix) * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+  vec3 toCam = camL - iPos;
+  float dist = length(toCam);
+  vec3 p;
+#ifdef TOP
+  // crown disc at 70% of the height, only for trees (not shrubs)
+  float w = abs(iSize.x) * 0.95;
+  p = iPos + vec3(position.x * w, iSize.y * 0.7, position.z * w);
+  vUv = vec2((iCell.x + position.x + 0.5) / uCols, (position.z + 0.5) * (1.0 - uSideV));
+  // fade in as the view gets steep (side views take over near the horizon)
+  float steep = clamp(toCam.y / max(dist, 1e-3), 0.0, 1.0);
+  vFade = smoothstep(0.35, 0.75, steep) * step(2.5, iSize.y);
+#else
+  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
+  if (dot(right, right) < 1e-6) right = vec3(1.0, 0.0, 0.0);
+  p = iPos + right * position.x * iSize.x + vec3(0.0, position.y * iSize.y, 0.0);
+  vUv = vec2((iCell.x + position.x + 0.5) / uCols, 1.0 - uSideV + position.y * uSideV);
+  float steep = clamp(toCam.y / max(dist, 1e-3), 0.0, 1.0);
+  vFade = 1.0 - smoothstep(0.6, 0.95, steep) * step(2.5, iSize.y) * 0.8;
+#endif
+  vTint = iCell.y;
+  gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(p, 1.0);
+  #include <logdepthbuf_vertex>
+}`;
+
+const SPRITE_FS = /* glsl */`
+uniform sampler2D uAtlas;
+varying vec2 vUv;
+varying float vTint;
+varying float vFade;
+#include <common>
+#include <logdepthbuf_pars_fragment>
+void main() {
+  #include <logdepthbuf_fragment>
+  vec4 c = texture2D(uAtlas, vUv);
+  float a = c.a * vFade;
+  if (a < 0.04) discard;
+  gl_FragColor = vec4(c.rgb * vTint, a);
+}`;

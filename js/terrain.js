@@ -181,7 +181,7 @@ export class Terrain {
     const fx2 = lonToTileX(lon, 2), fy2 = latToTileY(lat, 2);
     let cur = this.roots.find((r) => r.x === Math.floor(fx2) && r.y === Math.floor(fy2));
     while (cur) {
-      if (cur.ready && this.frame - cur.used <= 1) n = cur;
+      if (cur.ready && cur.drawn === this.frame) n = cur; // the tile actually on screen, not a finer one still waiting
       if (!cur.children) break;
       const fx = lonToTileX(lon, cur.z + 1), fy = latToTileY(lat, cur.z + 1);
       cur = cur.children.find((c) => c.x === Math.floor(fx) && c.y === Math.floor(fy));
@@ -280,19 +280,29 @@ export class Terrain {
         for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) n.children.push(new Node(n.z + 1, n.x * 2 + i, n.y * 2 + j, n));
       }
       if (!vis) { for (const c of n.children) this.visit(c); return; }
-      let all = true;
-      for (const c of n.children) {
+      // Draw every finer tile that is ready. Where one is still missing, this tile fills in only
+      // that quarter, so a coarse tile never covers ground that finer tiles already show.
+      let missing = false;
+      const skip = [0, 0, 0, 0];
+      for (let q = 0; q < 4; q++) {
+        const c = n.children[q];
         c.used = this.frame;
-        if (!c.ready && this.isVisible(c)) { all = false; this.load(c, this.screenError(c)); }
+        if (!this.isVisible(c)) { if (this.near(c)) this.visit(c); continue; }
+        if (c.ready) { this.visit(c); skip[q] = 1; }
+        else { missing = true; this.load(c, this.screenError(c)); }
       }
-      if (all) { for (const c of n.children) this.visit(c); return; }
-      // keep preparing hidden children too
-      for (const c of n.children) if (!this.isVisible(c) && this.near(c)) this.visit(c);
+      if (!missing) return;
+      if (n.mesh) n.mesh.material.uniforms.uSkip.value.set(skip[0], skip[1], skip[2], skip[3]);
+      n.partial = true;
+    } else if (n.partial) {
+      n.mesh.material.uniforms.uSkip.value.set(0, 0, 0, 0); n.partial = false;
     }
-    if (!vis) return;
-    this.visible.push(n);
+    n.drawn = this.frame; // the tile selected here (drawn when in view)
+    // Land cover and water load for off-screen tiles near you too, so turning shows them finished.
     if (n.lcPending) { this.attachLc(n); if (n.lcPending) this.want(n); }
     if (n.waterPending) { this.attachWater(n); if (n.waterPending) this.wants++; } // water never holds the loading screen
+    if (!vis) return;
+    this.visible.push(n);
   }
 
   // Request the elevation data of the finer tiles this one will split into, so every detail level
@@ -463,6 +473,7 @@ export class Terrain {
         uArid: { value: aridity(lats[N >> 1] / D2R, lons[N >> 1] / D2R) },
         uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
         uEdge: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uSkip: { value: new THREE.Vector4(0, 0, 0, 0) },
       },
       vertexShader: terrainVertex,
       fragmentShader: terrainFragment,
