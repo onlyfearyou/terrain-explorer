@@ -78,9 +78,9 @@ export class Viewer {
     const az = 140 * D2R, el = 34 * D2R;
     const s = [0, 1, 2].map((i) => Math.cos(el) * (Math.sin(az) * E.e[i] + Math.cos(az) * E.n[i]) + Math.sin(el) * E.u[i]);
     this.terrain.uniforms.uSun.value.set(s[0], s[1], s[2]).normalize();
-    Object.assign(this.fly, { lat, lon, th: 0, dist: 25000, heading: 0, pitch: 60 * D2R });
-    Object.assign(this.walk, { lat, lon, yaw: 0, pitch: 0, vz: 0, grounded: true });
-    this.setMode('fly', true);
+    Object.assign(this.fly, { lat, lon, th: 0, dist: 650, heading: 0, pitch: 38 * D2R });
+    Object.assign(this.walk, { lat, lon, feet: 0, yaw: 0, pitch: 0, vz: 0, grounded: true });
+    this.setMode('walk', true);
     this.loading = { lat, lon, t: performance.now() };
     this.ui.loading(true, 'Loading terrain…');
     this.start();
@@ -219,7 +219,8 @@ export class Viewer {
 
     this.terrain.update(this.camera, camEcef, this.vh, this.agl || 0);
     this.store.pump();
-    this.renderer.render(this.scene, this.camera);
+    this.frameNo = (this.frameNo || 0) + 1;
+    if (!this.loading) this.renderer.render(this.scene, this.camera);
     if (t - this.lastHudT > 250) { this.lastHudT = t; this.hud(); }
   }
 
@@ -239,21 +240,20 @@ export class Viewer {
     }
   }
 
+  // Hold a loading screen until the terrain around the drop point is fully streamed in.
   stepLoading() {
-    const L = this.loading;
-    this.fly.dist = 25000;
+    const L = this.loading, st = this.store;
     const g = this.terrain.heightAt(L.lat, L.lon, true);
+    if (g) { if (!L.placed || Math.abs(this.walk.feet - g.h) > 0.01) { this.walk.feet = g.h; L.placed = true; } }
+    const fine = g && (g.src === 'u' || st.dead('u') || (g.z >= 15 && performance.now() - L.t > 6000));
+    const pending = st.queue.size + st.active;
+    L.quiet = fine && pending === 0 && this.terrain.visible.length > 0 ? (L.quiet || 0) + 1 : 0;
     const elapsed = performance.now() - L.t;
-    if (g && (g.src === 'u' || g.z >= 15 || elapsed > 8000)) {
+    if (this.frameNo % 10 === 0) this.ui.loading(true, pending ? `Loading terrain… ${pending} pieces left` : 'Almost ready…');
+    if (L.quiet > 40 || (g && elapsed > 40000)) {
       this.loading = null;
-      this.fly.th = g.h;
       this.ui.loading(false);
-      // Descend from the sky to eye level, then hand over to walking.
-      Object.assign(this.fly, { heading: 0, pitch: 62 * D2R, dist: 25000 });
-      this.animate({ dist: 6, pitch: 4 * D2R }, 3200, () => {
-        Object.assign(this.walk, { lat: L.lat, lon: L.lon, feet: this.fly.th, yaw: this.fly.heading, pitch: 0.0, vz: 0, grounded: true });
-        this.setMode('walk', true);
-      });
+      this.ui.fade();
     }
   }
 
@@ -270,7 +270,7 @@ export class Viewer {
 
   stepWalk(dt) {
     const w = this.walk, keys = this.input.keys;
-    let mx = this.input.x, my = this.input.y;
+    let mx = this.loading ? 0 : this.input.x, my = this.loading ? 0 : this.input.y;
     if (keys.has('KeyW') || keys.has('ArrowUp')) my += 1;
     if (keys.has('KeyS') || keys.has('ArrowDown')) my -= 1;
     if (keys.has('KeyD') || keys.has('ArrowRight')) mx += 1;
@@ -299,9 +299,11 @@ export class Viewer {
     const cp = Math.cos(w.pitch), sp = Math.sin(w.pitch);
     const fwd = [0, 1, 2].map((i) => cp * (fe * E.e[i] + fn * E.n[i]) + sp * E.u[i]);
     this.camera.near = 0.05;
+    const drawn = this.terrain.meshHeightAt(w.lat, w.lon);
+    const eye = Math.max(w.feet + EYE, drawn != null ? drawn + 0.6 : -1e9);
     this.groundH = w.feet; this.agl = EYE;
     this.ui.coords(w.lat, w.lon);
-    return this.orient(llhToEcef(w.lat, w.lon, w.feet + EYE), fwd, E.u, 0);
+    return this.orient(llhToEcef(w.lat, w.lon, eye), fwd, E.u, 0);
   }
 
   stepFly() {

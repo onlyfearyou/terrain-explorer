@@ -157,6 +157,32 @@ export class Terrain {
     return null;
   }
 
+  // Height of the surface as currently drawn (the finest tile in use at this spot), following
+  // the mesh triangles. The camera is kept above this so it never dips under a coarser tile.
+  meshHeightAt(lat, lon) {
+    let n = null;
+    const fx2 = lonToTileX(lon, 2), fy2 = latToTileY(lat, 2);
+    let cur = this.roots.find((r) => r.x === Math.floor(fx2) && r.y === Math.floor(fy2));
+    while (cur) {
+      if (cur.ready && this.frame - cur.used <= 1) n = cur;
+      if (!cur.children) break;
+      const fx = lonToTileX(lon, cur.z + 1), fy = latToTileY(lat, cur.z + 1);
+      cur = cur.children.find((c) => c.x === Math.floor(fx) && c.y === Math.floor(fy));
+    }
+    if (!n || !n.demRef) return null;
+    const { v, u0, t0, us } = n.demRef;
+    const gx = (lonToTileX(lon, n.z) - n.x) * N, gy = (latToTileY(lat, n.z) - n.y) * N;
+    const i = Math.min(Math.floor(gx), N - 1), j = Math.min(Math.floor(gy), N - 1);
+    const fx = gx - i, fy = gy - j;
+    const H = (a, b) => {
+      let h = sampleDem(v, u0 + (a / N) * us, t0 + (b / N) * us);
+      if (h < 0 && !inBasin(lat / D2R, lon / D2R)) h = 0;
+      return h;
+    };
+    const ha = H(i, j), hb = H(i + 1, j), hc = H(i, j + 1), hd = H(i + 1, j + 1);
+    return fx + fy <= 1 ? ha + (hb - ha) * fx + (hc - ha) * fy : hd + (hc - hd) * (1 - fx) + (hb - hd) * (1 - fy);
+  }
+
   // ---------- per-frame selection ----------
   update(camera, camEcef, viewportH, camAlt = 0) {
     this.camAlt = camAlt;
@@ -209,7 +235,7 @@ export class Terrain {
     if (!vis && !this.near(n)) return;
     const err = this.screenError(n);
     if (!n.ready) { this.load(n, vis ? err : err * 0.3); return; }
-    const tau = vis ? this.tau : this.tau * 1.6;
+    const tau = vis || len(sub(this.camEcef, n.center)) - n.radius < 400 ? this.tau : this.tau * 1.6;
     if (n.z < this.maxZ && err > tau) {
       if (!n.children) {
         n.children = [];
@@ -350,6 +376,7 @@ export class Terrain {
     m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
     this.group.add(m);
     n.mesh = m; n.ready = true; n.demSrc = s.src; n.demZ = s.z;
+    n.demRef = { v, u0, t0, us };
     n.lcPending = true; n.waterPending = n.z >= WATER_MIN_Z;
     this.attachLc(n);
     if (n.waterPending) this.attachWater(n);
