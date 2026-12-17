@@ -55,10 +55,11 @@ const GEOCODERS = [
 ];
 let working = 0;
 export async function search(q) {
-  let lastErr;
+  let lastErr; const errs = [];
   for (let k = 0; k < GEOCODERS.length; k++) {
     const i = (working + k) % GEOCODERS.length;
-    try { const res = await GEOCODERS[i](q); working = i; return res; } catch (e) { lastErr = e; }
+    try { const res = await GEOCODERS[i](q); working = i; return res; } catch (e) { lastErr = e; errs.push(e.message); }
   }
+  lastErr.message = errs.join('; ');
   throw lastErr;
 }
