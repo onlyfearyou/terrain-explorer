@@ -7,14 +7,20 @@ const fmtFt = (m) => `${Math.round(m * 3.28084).toLocaleString()} ft`;
 const fmtM = (m) => `${Math.round(m).toLocaleString()} m`;
 const fmtDist = (m) => (m >= 1609 ? `${(m / 1609.34).toLocaleString(undefined, { maximumFractionDigits: m > 16000 ? 0 : 1 })} mi` : fmtFt(m));
 
-const picker = createPicker($('map'), (lat, lon) => {
+let picker = null;
+const onPin = (lat, lon) => {
   pin = { lat, lon };
   const ok = inMainland(lat, lon);
   $('pin-info').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
   $('pin-note').textContent = ok ? '' : 'Pick a spot in the mainland US.';
   $('drop').disabled = !ok;
   $('sheet').classList.add('has-pin');
-});
+};
+try { picker = createPicker($('map'), onPin); }
+catch (err) {
+  console.error(err);
+  $('sheet').querySelector('.hint').textContent = 'This browser could not start the map (WebGL is needed).';
+}
 
 // ---- search ----
 const results = $('results');
@@ -32,7 +38,7 @@ $('search').addEventListener('submit', async (e) => {
       const li = document.createElement('li');
       const b = document.createElement('button');
       b.type = 'button'; b.textContent = r.name;
-      b.onclick = () => { results.hidden = true; $('q').blur(); picker.setPin(r.lon, r.lat, true); };
+      b.onclick = () => { results.hidden = true; $('q').blur(); picker?.setPin(r.lon, r.lat, true); };
       li.appendChild(b); results.appendChild(li);
     }
   } catch {
@@ -73,7 +79,7 @@ $('drop').addEventListener('click', async () => {
 $('back').addEventListener('click', () => {
   document.body.classList.remove('viewing');
   viewer?.stop();
-  picker.map.resize();
+  picker?.map.resize();
 });
 $('btn-walk').addEventListener('click', () => viewer?.setMode('walk'));
 $('btn-fly').addEventListener('click', () => viewer?.setMode('fly'));
