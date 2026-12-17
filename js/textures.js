@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 
 export const SIZE = 512;
-export const LAYERS = ['grass', 'dryGrass', 'sand', 'rock', 'forestFloor', 'desertSoil', 'snow', 'gravel'];
+export const LAYERS = ['grass', 'dryGrass', 'sand', 'rock', 'forestFloor', 'desertSoil', 'snow', 'gravel', 'canopy'];
 
 function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
 
@@ -162,6 +162,18 @@ const GEN = {
       return [c[0] * k, c[1] * k, c[2] * k, 0.2 + s * 0.6];
     });
   },
+};
+
+// Tree canopy seen from above: packed crowns, each lit from one side, dark gaps between.
+GEN.canopy = (n, r) => {
+  const crowns = scatter(r, 22, 0.022, 0.045);
+  return layer((u, v, i) => {
+    const g = crowns.grid[i], t = crowns.tone[i];
+    const shade = 0.55 + 0.45 * g;
+    const leaf = n(u * 256, v * 256, 256);
+    const k = (0.35 + 0.65 * sstep(0.0, 0.35, g)) * shade * (0.85 + leaf * 0.3) * (0.85 + t * 0.3);
+    return [k, k, k, 0.3 + g * 0.6];
+  });
 };
 
 export function makeMaterialTextures() {

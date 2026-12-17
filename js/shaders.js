@@ -79,6 +79,7 @@ varying float vSea;
 #define DESERT 5.0
 #define SNOW 6.0
 #define GRAVEL 7.0
+#define CANOPY 8.0
 
 float hash2(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vnoise(vec2 p) {
@@ -101,28 +102,30 @@ vec4 mat(float layer, vec2 wp, float scale, float far) {
 }
 
 // Ground cover for a land cover class: two layers and their mix, plus the canopy colour seen from afar (forests).
+float pick(float humid, float arid) { return uArid > 0.5 ? arid : humid; }
 void classMat(float id, out float la, out float lb, out float mixB, out vec3 canopy, out float isForest) {
   float A = uArid;
-  la = mix(GRASS, DRY, step(0.5, A)); lb = la; mixB = 0.0; canopy = vec3(0.0); isForest = 0.0;
+  la = pick(GRASS, DRY); lb = la; mixB = 0.0; canopy = vec3(0.0); isForest = 0.0;
   if (id == 1.0 || id == 12.0 || id == 13.0 || id == 14.0 || id == 10.0 || id == 16.0) {
-    isForest = 1.0; la = FOREST; lb = mix(GRASS, DRY, A); mixB = 0.25;
+    isForest = 1.0; la = FOREST; lb = pick(GRASS, DRY); mixB = 0.25;
     canopy = id == 13.0 ? vec3(0.17, 0.27, 0.16) : id == 12.0 ? vec3(0.27, 0.38, 0.19) : id == 16.0 ? vec3(0.30, 0.38, 0.21) : vec3(0.22, 0.32, 0.18);
     canopy = mix(canopy, canopy * vec3(1.1, 1.0, 0.8), A);
-  } else if (id == 2.0) { la = mix(DRY, DESERT, A); lb = DRY; mixB = 0.35; }
-  else if (id == 3.0 || id == 11.0) { la = mix(GRASS, DRY, A); lb = DESERT; mixB = 0.2 * A; }
-  else if (id == 4.0) { la = mix(GRASS, DRY, A * 0.7); lb = GRAVEL; mixB = 0.15; }
+  } else if (id == 2.0) { la = pick(DRY, DESERT); lb = DRY; mixB = 0.35; }
+  else if (id == 3.0 || id == 11.0) { la = pick(GRASS, DRY); lb = DESERT; mixB = 0.2 * A; }
+  else if (id == 4.0) { la = pick(GRASS, DRY); lb = GRAVEL; mixB = 0.15; }
   else if (id == 15.0) { la = GRASS; lb = DRY; mixB = 0.25 * A; }
-  else if (id == 6.0) { la = mix(GRAVEL, SAND, A); lb = ROCK; mixB = 0.3; }
+  else if (id == 6.0) { la = pick(GRAVEL, SAND); lb = ROCK; mixB = 0.3; }
   else if (id == 7.0) { la = SNOW; lb = SNOW; }
   else if (id == 9.0) { la = GRASS; lb = GRAVEL; mixB = 0.3; }
   else if (id == 8.0) { la = GRAVEL; lb = SAND; mixB = 0.4; }
-  else if (id == 0.0) { la = mix(GRASS, DRY, A); lb = DESERT; mixB = 0.3 * A; }
+  else if (id == 0.0) { la = pick(GRASS, DRY); lb = DESERT; mixB = 0.3 * A; }
 }
 
 // Height-based blend: the layer whose texture "height" pokes through wins, giving natural edges.
+float gSoft = 0.25;
 vec4 hblend(vec4 a, vec4 b, float t) {
   float ha = a.a + (1.0 - t) , hb = b.a + t;
-  float m = max(ha, hb) - 0.25;
+  float m = max(ha, hb) - gSoft;
   float wa = max(ha - m, 0.0), wb = max(hb - m, 0.0);
   return (a * wa + b * wb) / (wa + wb + 1e-4);
 }
@@ -151,12 +154,14 @@ void main() {
   float far = smoothstep(300.0, 4000.0, dist);
   if (uHasLc > 0.5 && uUseLc > 0.5) {
     vec2 luv = vUv * uLcXf.zw + uLcXf.xy;
-    vec2 jit = vec2(fbm3(wp / 11.0), fbm3(wp / 11.0 + 17.3)) - 0.5;
-    jit += (vec2(vnoise(wp / 2.3), vnoise(wp / 2.3 + 5.1)) - 0.5) * 0.35;
-    vec2 px = luv * uLcSize + jit * 1.1 * (1.0 - far);
+    vec2 jit = (vec2(fbm3(wp / 45.0), fbm3(wp / 45.0 + 17.3)) - 0.5) * 2.4 * (1.0 - smoothstep(3000.0, 9000.0, dist));
+    jit += (vec2(fbm3(wp / 11.0), fbm3(wp / 11.0 + 7.1)) - 0.5) * (1.0 - smoothstep(800.0, 2500.0, dist));
+    jit += (vec2(vnoise(wp / 2.3), vnoise(wp / 2.3 + 5.1)) - 0.5) * 0.35 * (1.0 - smoothstep(60.0, 200.0, dist));
+    vec2 px = luv * uLcSize + jit * 1.1;
     id = floor(texture2D(uLc, (floor(px) + 0.5) / uLcSize).r * 255.0 + 0.5);
   }
 
+  gSoft = mix(0.25, 2.0, smoothstep(30.0, 400.0, dist));
   float la, lb, mixB, isForest; vec3 canopy;
   classMat(id, la, lb, mixB, canopy, isForest);
   float sc = 2.2;
@@ -173,8 +178,9 @@ void main() {
   vec3 alb = toLin(ground.rgb);
 
   // Forests: from eye level you see the floor; from a distance the canopy colour takes over.
-  float canopyT = isForest * smoothstep(40.0, 400.0, dist) * (1.0 - rockT * 0.8);
-  vec3 can = toLin(canopy) * (0.8 + 0.45 * fbm3(wp / 6.0));
+  float canopyT = isForest * smoothstep(25.0, 250.0, dist) * (1.0 - rockT * 0.8);
+  float crown = mat(CANOPY, wp, 14.0, far).r;
+  vec3 can = toLin(canopy) * mix(crown * 1.5, 0.9, smoothstep(2000.0, 8000.0, dist)) * (0.85 + 0.3 * fbm3(wp / 60.0));
   alb = mix(alb, can, canopyT);
 
   // Larger-scale tonal variation so open ground isn't uniform from the air.
@@ -191,8 +197,8 @@ void main() {
   water = max(water, smoothstep(0.3, 0.7, vSea));
 
   // ---- lighting (linear) ----
-  vec3 sunCol = vec3(1.0, 0.94, 0.84) * 2.6;
-  vec3 skyCol = vec3(0.50, 0.62, 0.80) * 0.75;
+  vec3 sunCol = vec3(1.0, 0.94, 0.84) * 2.0;
+  vec3 skyCol = vec3(0.50, 0.62, 0.80) * 0.6;
   float ndl = max(dot(n, uSun), 0.0);
   float hemi = 0.5 + 0.5 * dot(n, up);
   vec3 col = alb * (sunCol * ndl * mix(1.0, ao, 0.4) + skyCol * hemi * ao + vec3(0.05, 0.045, 0.04) * (1.0 - hemi));
