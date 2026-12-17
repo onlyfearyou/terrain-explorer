@@ -1,6 +1,6 @@
 // Streaming of raster data tiles (elevation + land cover) with a priority queue,
 // concurrency limit and LRU cache.
-import { tileBounds3857 } from './geo.js';
+import { tileBounds3857, tileLat, tileLon, radiiAt, D2R } from './geo.js';
 
 const TERRARIUM = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 // USGS 3DEP dynamic elevation service: best available (1 m lidar where flown).
@@ -19,6 +19,18 @@ const WORLDCOVER = (z, x, y) =>
 const NLCD = (z, x, y) =>
   'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms?service=WMS&version=1.1.1&request=GetMap' +
   `&layers=NLCD_2021_Land_Cover_L48&styles=&srs=EPSG:3857&bbox=${tileBounds3857(z, x, y).join(',')}&width=256&height=256&format=image/png&transparent=true`;
+
+// USGS National Hydrography Dataset: river and lake polygons at true width.
+// Large-scale layers (9 area, 12 waterbody) draw from ~z13; small-scale (7, 10) from z10.
+// Only real open water: StreamRiver/SeaOcean areas; Lake/Pond, Reservoir, Estuary waterbodies.
+const NHD = (z, x, y) => {
+  const big = z >= 13, a = big ? 9 : 7, w = big ? 12 : 10;
+  const defs = encodeURIComponent(JSON.stringify({ [a]: 'ftype IN (460,445)', [w]: 'ftype IN (390,436,493)' }));
+  return 'https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/export?' +
+    `bbox=${tileBounds3857(z, x, y).join(',')}&bboxSR=3857&imageSR=3857&size=256,256&format=png32&transparent=true` +
+    `&layers=show:${a},${w}&layerDefs=${defs}&f=image`;
+};
+export const WATER_MIN_Z = 10, WATER_MAX_Z = 16;
 
 export const TERRARIUM_MAX_Z = 15;
 export const USGS_Z = 17;      // 257 px over a z17 tile ≈ 0.9 m per sample in the US
@@ -85,6 +97,31 @@ async function pixels(blob) {
   return d;
 }
 
+// Relief normals (east, north, up) and a small ambient-occlusion term from the full-resolution DEM.
+function reliefMap(h, w, hh, z, x, y, centers) {
+  const latC = tileLat(y + 0.5, z);
+  const tileW = (2 * Math.PI * radiiAt(latC).perLon) / 2 ** z;
+  const px = tileW / (centers ? w : w - 1);
+  const out = new Uint8Array(w * hh * 4);
+  const at = (i, j) => h[Math.min(Math.max(j, 0), hh - 1) * w + Math.min(Math.max(i, 0), w - 1)];
+  const R = 3;
+  for (let j = 0; j < hh; j++) for (let i = 0; i < w; i++) {
+    const dzdx = (at(i + 1, j) - at(i - 1, j)) / (2 * px);
+    const dzdn = (at(i, j - 1) - at(i, j + 1)) / (2 * px);
+    const l = Math.hypot(dzdx, dzdn, 1);
+    const k = (j * w + i) * 4;
+    out[k] = (-dzdx / l * 0.5 + 0.5) * 255;
+    out[k + 1] = (-dzdn / l * 0.5 + 0.5) * 255;
+    out[k + 2] = (1 / l * 0.5 + 0.5) * 255;
+    // occlusion: how far this point sits below its neighbourhood, relative to the neighbourhood size
+    const c = at(i, j);
+    const m = (at(i - R, j) + at(i + R, j) + at(i, j - R) + at(i, j + R) + at(i - R, j - R) + at(i + R, j + R) + at(i - R, j + R) + at(i + R, j - R)) / 8;
+    const occ = Math.max(0, Math.min(1, ((m - c) / (R * px)) * 1.2));
+    out[k + 3] = (1 - occ) * 255;
+  }
+  return out;
+}
+
 async function loadTerrarium(z, x, y, signal) {
   const r = await fetch(TERRARIUM(z, x, y), { signal, mode: 'cors' });
   if (!r.ok) throw new Error('http ' + r.status);
@@ -96,7 +133,8 @@ async function loadTerrarium(z, x, y, signal) {
     h[i] = v; if (v < mn) mn = v; if (v > mx) mx = v;
   }
   // Terrarium samples are pixel centres.
-  return { kind: 'terrarium', w: img.width, h: img.height, data: h, min: mn, max: mx, centers: true };
+  return { kind: 'terrarium', w: img.width, h: img.height, data: h, min: mn, max: mx, centers: true,
+    relief: reliefMap(h, img.width, img.height, z, x, y, true) };
 }
 
 async function loadUsgs(z, x, y, signal) {
@@ -116,7 +154,8 @@ async function loadUsgs(z, x, y, signal) {
   if (bad > n * 0.02) return null; // patchy coverage: fall back to the coarser source
   if (bad) for (let i = 0; i < n; i++) if (Number.isNaN(out[i])) out[i] = mn;
   // Samples sit exactly on the tile grid (257 over the tile, edges shared).
-  return { kind: 'usgs', w: pb.width, h: pb.height, data: out, min: mn, max: mx, centers: false };
+  return { kind: 'usgs', w: pb.width, h: pb.height, data: out, min: mn, max: mx, centers: false,
+    relief: reliefMap(out, pb.width, pb.height, z, x, y, false) };
 }
 
 const lcState = { wcFail: 0, wcOk: 0, last: null };
@@ -125,12 +164,56 @@ async function loadLandcover(z, x, y, signal) {
     try {
       const v = await loadClasses(WORLDCOVER(z, x, y), LC_COLORS, signal);
       lcState.wcOk++; lcState.last = 'l';
-      return v;
+      return fillDeveloped(v, z, x);
     } catch (e) { lcState.wcFail++; }
   }
   const v = await loadClasses(NLCD(z, x, y), NLCD_COLORS, signal);
   lcState.last = 'n';
+  return fillDeveloped(v, z, x);
+}
+
+// No infrastructure: developed pixels take the class of the nearest natural pixel
+// (two-pass nearest-label propagation). Fully built-up tiles get the regional natural cover.
+function fillDeveloped(v, z, x) {
+  const { w, h, data } = v;
+  let dev = 0;
+  for (let i = 0; i < data.length; i++) if (data[i] === 5) dev++;
+  if (!dev) return v;
+  const lon = tileLon(x + 0.5, z) / D2R;
+  const regional = lon < -100 ? 2 : 3; // west: scrub, east: grassland
+  if (dev === data.length || dev > data.length - 8) { data.fill(regional); return v; }
+  const dist = new Float32Array(w * h);
+  for (let i = 0; i < data.length; i++) dist[i] = data[i] === 5 || data[i] === 0 ? 1e9 : 0;
+  const pass = (fwd) => {
+    for (let jj = 0; jj < h; jj++) {
+      const j = fwd ? jj : h - 1 - jj;
+      for (let ii = 0; ii < w; ii++) {
+        const i = fwd ? ii : w - 1 - ii, k = j * w + i;
+        const nb = fwd ? [[i - 1, j, 1], [i, j - 1, 1], [i - 1, j - 1, 1.41], [i + 1, j - 1, 1.41]]
+                       : [[i + 1, j, 1], [i, j + 1, 1], [i + 1, j + 1, 1.41], [i - 1, j + 1, 1.41]];
+        for (const [a, b, c] of nb) {
+          if (a < 0 || b < 0 || a >= w || b >= h) continue;
+          const q = b * w + a;
+          if (dist[q] + c < dist[k]) { dist[k] = dist[q] + c; data[k] = data[q]; }
+        }
+      }
+    }
+  };
+  pass(true); pass(false);
+  for (let i = 0; i < data.length; i++) if (data[i] === 5) data[i] = regional;
   return v;
+}
+
+async function loadWater(z, x, y, signal) {
+  const r = await fetch(NHD(z, x, y), { signal, mode: 'cors' });
+  if (!r.ok) throw new Error('http ' + r.status);
+  const ct = r.headers.get('content-type') || '';
+  if (!ct.includes('image')) throw new Error('not an image');
+  const img = await pixels(await r.blob());
+  const n = img.width * img.height, m = new Uint8Array(n);
+  let any = 0;
+  for (let i = 0; i < n; i++) if (img.data[i * 4 + 3] > 40) { m[i] = 255; any++; }
+  return { kind: 'water', w: img.width, h: img.height, data: m, any };
 }
 export const lcProvider = () => lcState.last;
 
@@ -153,7 +236,7 @@ async function loadClasses(url, palette, signal) {
   return { kind: 'lc', w: img.width, h: img.height, data: cls, any };
 }
 
-const LOADERS = { t: loadTerrarium, u: loadUsgs, l: loadLandcover };
+const LOADERS = { t: loadTerrarium, u: loadUsgs, l: loadLandcover, w: loadWater };
 
 export class DataStore {
   constructor() {
@@ -162,8 +245,8 @@ export class DataStore {
     this.active = 0;
     this.maxActive = 8;
     this.frame = 0;
-    this.failures = { t: 0, u: 0, l: 0 };
-    this.ok = { t: 0, u: 0, l: 0 };
+    this.failures = { t: 0, u: 0, l: 0, w: 0 };
+    this.ok = { t: 0, u: 0, l: 0, w: 0 };
     this.onLoad = null;
   }
   // A source is considered unavailable (e.g. blocked by CORS) after repeated failures with no successes.
@@ -214,6 +297,8 @@ export class DataStore {
     for (const [k] of arr) {
       if (this.cache.size <= target) break;
       if (/^t\/[0-3]\//.test(k)) continue; // keep coarse world tiles
+      const v = this.cache.get(k).value;
+      v?.tex?.dispose(); v?.reliefTex?.dispose();
       this.cache.delete(k);
     }
   }

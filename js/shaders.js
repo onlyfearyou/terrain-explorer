@@ -42,18 +42,26 @@ void main() {
 }`;
 
 export const terrainFragment = /* glsl */`
+precision highp sampler2DArray;
 uniform sampler2D uLc;
 uniform vec4 uLcXf;
 uniform vec2 uLcSize;
 uniform float uHasLc;
 uniform float uUseLc;
+uniform sampler2D uRelief;
+uniform vec4 uReliefXf;
+uniform sampler2D uWater;
+uniform vec4 uWaterXf;
+uniform float uHasWater;
+uniform sampler2DArray uMat;
+uniform float uArid;
 uniform vec3 uSun;
 uniform vec3 uHaze;
 uniform float uFogDensity;
 uniform vec3 uCamUp;
-varying vec3 vUp;
 uniform vec3 uPal[17];
 uniform float uDetail;
+varying vec3 vUp;
 varying vec3 vN;
 varying vec2 vUv;
 varying vec3 vGeo;
@@ -62,94 +70,152 @@ varying float vSea;
 #include <common>
 #include <logdepthbuf_pars_fragment>
 
+// material layers
+#define GRASS 0.0
+#define DRY 1.0
+#define SAND 2.0
+#define ROCK 3.0
+#define FOREST 4.0
+#define DESERT 5.0
+#define SNOW 6.0
+#define GRAVEL 7.0
+
 float hash2(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vnoise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash2(i), hash2(i + vec2(1, 0)), u.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), u.x), u.y);
 }
-// Fades a noise octave out once its features shrink below a pixel or so.
-float octave(vec2 p, float size, float dist) {
-  float fade = 1.0 - smoothstep(size * 150.0, size * 600.0, dist);
-  return (vnoise(p / size) - 0.5) * fade;
-}
-vec3 pal(float id) {
-  int i = int(id + 0.5);
-  vec3 c = uPal[0];
-  for (int k = 0; k < 17; k++) if (k == i) c = uPal[k];
+float fbm3(vec2 p) { return vnoise(p) * 0.5 + vnoise(p * 2.03) * 0.3 + vnoise(p * 4.01) * 0.2; }
+vec3 toLin(vec3 c) { return c * c; }
+
+// Material sample, anti-tiled: two scales, the second rotated, blended by large-scale noise.
+vec4 mat(float layer, vec2 wp, float scale, float far) {
+  vec2 a = wp / scale;
+  vec2 b = mat2(0.8, -0.6, 0.6, 0.8) * wp / (scale * 3.7) + 0.37;
+  vec4 c1 = texture(uMat, vec3(a, layer));
+  vec4 c2 = texture(uMat, vec3(b, layer));
+  float m = smoothstep(0.3, 0.7, vnoise(wp / (scale * 9.0)));
+  vec4 c = mix(c1, c2, mix(m * 0.6, 0.5, far));
   return c;
 }
-float cls(vec2 texel) { return floor(texture2D(uLc, (texel + 0.5) / uLcSize).r * 255.0 + 0.5); }
+
+// Ground cover for a land cover class: two layers and their mix, plus the canopy colour seen from afar (forests).
+void classMat(float id, out float la, out float lb, out float mixB, out vec3 canopy, out float isForest) {
+  float A = uArid;
+  la = mix(GRASS, DRY, step(0.5, A)); lb = la; mixB = 0.0; canopy = vec3(0.0); isForest = 0.0;
+  if (id == 1.0 || id == 12.0 || id == 13.0 || id == 14.0 || id == 10.0 || id == 16.0) {
+    isForest = 1.0; la = FOREST; lb = mix(GRASS, DRY, A); mixB = 0.25;
+    canopy = id == 13.0 ? vec3(0.17, 0.27, 0.16) : id == 12.0 ? vec3(0.27, 0.38, 0.19) : id == 16.0 ? vec3(0.30, 0.38, 0.21) : vec3(0.22, 0.32, 0.18);
+    canopy = mix(canopy, canopy * vec3(1.1, 1.0, 0.8), A);
+  } else if (id == 2.0) { la = mix(DRY, DESERT, A); lb = DRY; mixB = 0.35; }
+  else if (id == 3.0 || id == 11.0) { la = mix(GRASS, DRY, A); lb = DESERT; mixB = 0.2 * A; }
+  else if (id == 4.0) { la = mix(GRASS, DRY, A * 0.7); lb = GRAVEL; mixB = 0.15; }
+  else if (id == 15.0) { la = GRASS; lb = DRY; mixB = 0.25 * A; }
+  else if (id == 6.0) { la = mix(GRAVEL, SAND, A); lb = ROCK; mixB = 0.3; }
+  else if (id == 7.0) { la = SNOW; lb = SNOW; }
+  else if (id == 9.0) { la = GRASS; lb = GRAVEL; mixB = 0.3; }
+  else if (id == 8.0) { la = GRAVEL; lb = SAND; mixB = 0.4; }
+  else if (id == 0.0) { la = mix(GRASS, DRY, A); lb = DESERT; mixB = 0.3 * A; }
+}
+
+// Height-based blend: the layer whose texture "height" pokes through wins, giving natural edges.
+vec4 hblend(vec4 a, vec4 b, float t) {
+  float ha = a.a + (1.0 - t) , hb = b.a + t;
+  float m = max(ha, hb) - 0.25;
+  float wa = max(ha - m, 0.0), wb = max(hb - m, 0.0);
+  return (a * wa + b * wb) / (wa + wb + 1e-4);
+}
 
 void main() {
   #include <logdepthbuf_fragment>
   float dist = length(vView);
   vec3 up = normalize(vUp);
-  vec3 n = normalize(vN);
-  if (!gl_FrontFacing && dot(n, up) < 0.0) n = -n;
-  float slope = 1.0 - dot(n, up);
-  float elev = vGeo.z;
+  vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), up));
+  vec3 north = cross(up, east);
   vec2 wp = vGeo.xy;
+  float elev = vGeo.z;
 
-  // ---- surface type ----
-  vec3 base;
-  float water = 0.0;
-  float bareW = 0.0;
+  // ---- relief: normal from the full-resolution elevation data ----
+  vec4 rel = texture2D(uRelief, vUv * uReliefXf.zw + uReliefXf.xy);
+  vec3 rn = rel.xyz * 2.0 - 1.0;
+  vec3 n = normalize(east * rn.x + north * rn.y + up * rn.z);
+  vec3 gn = normalize(vN);
+  if (dot(gn, up) < 0.0) gn = -gn;
+  if (rel.z < 0.01) n = gn; // no relief map
+  float slope = 1.0 - clamp(dot(n, up), 0.0, 1.0);
+  float ao = mix(1.0, rel.a, 0.85);
+
+  // ---- land cover class (dithered nearest, so boundaries are organic, not pixel squares) ----
+  float id = 0.0;
+  float far = smoothstep(300.0, 4000.0, dist);
   if (uHasLc > 0.5 && uUseLc > 0.5) {
     vec2 luv = vUv * uLcXf.zw + uLcXf.xy;
-    vec2 jit = vec2(vnoise(wp / 9.0), vnoise(wp / 9.0 + 17.3)) - 0.5;
-    vec2 px = luv * uLcSize - 0.5 + jit * 0.9 * (1.0 - smoothstep(800.0, 3000.0, dist));
-    vec2 i0 = floor(px), f = fract(px);
-    f = smoothstep(0.15, 0.85, f);
-    float c00 = cls(i0), c10 = cls(i0 + vec2(1, 0)), c01 = cls(i0 + vec2(0, 1)), c11 = cls(i0 + vec2(1, 1));
-    float w00 = (1.0 - f.x) * (1.0 - f.y), w10 = f.x * (1.0 - f.y), w01 = (1.0 - f.x) * f.y, w11 = f.x * f.y;
-    base = pal(c00) * w00 + pal(c10) * w10 + pal(c01) * w01 + pal(c11) * w11;
-    water = (c00 == 8.0 ? w00 : 0.0) + (c10 == 8.0 ? w10 : 0.0) + (c01 == 8.0 ? w01 : 0.0) + (c11 == 8.0 ? w11 : 0.0);
-    bareW = (c00 == 6.0 ? w00 : 0.0) + (c10 == 6.0 ? w10 : 0.0) + (c01 == 6.0 ? w01 : 0.0) + (c11 == 6.0 ? w11 : 0.0);
-  } else {
-    // No land-cover data: meadow with altitude-driven snow.
-    base = mix(uPal[3], uPal[1], smoothstep(0.35, 0.75, 0.5 + octave(wp, 700.0, dist)));
-    base = mix(base, uPal[7], smoothstep(3300.0, 3700.0, elev) * (1.0 - smoothstep(0.15, 0.3, slope)));
+    vec2 jit = vec2(fbm3(wp / 11.0), fbm3(wp / 11.0 + 17.3)) - 0.5;
+    jit += (vec2(vnoise(wp / 2.3), vnoise(wp / 2.3 + 5.1)) - 0.5) * 0.35;
+    vec2 px = luv * uLcSize + jit * 1.1 * (1.0 - far);
+    id = floor(texture2D(uLc, (floor(px) + 0.5) / uLcSize).r * 255.0 + 0.5);
   }
+
+  float la, lb, mixB, isForest; vec3 canopy;
+  classMat(id, la, lb, mixB, canopy, isForest);
+  float sc = 2.2;
+  vec4 A = mat(la, wp, sc, far);
+  vec4 B = mat(lb, wp, sc * 1.3, far);
+  float t = clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9 * step(0.01, mixB), 0.0, 1.0);
+  vec4 ground = hblend(A, B, t);
+
+  // Snow above ~3500 m when no land cover says otherwise; rock on steep slopes and high ridges.
+  float rockT = smoothstep(0.17, 0.30, slope + (fbm3(wp / 7.0) - 0.5) * 0.12);
+  rockT = max(rockT, smoothstep(3500.0, 3900.0, elev) * 0.7);
+  vec4 R = mat(ROCK, wp, 3.5, far);
+  ground = hblend(ground, R, rockT);
+  vec3 alb = toLin(ground.rgb);
+
+  // Forests: from eye level you see the floor; from a distance the canopy colour takes over.
+  float canopyT = isForest * smoothstep(40.0, 400.0, dist) * (1.0 - rockT * 0.8);
+  vec3 can = toLin(canopy) * (0.8 + 0.45 * fbm3(wp / 6.0));
+  alb = mix(alb, can, canopyT);
+
+  // Larger-scale tonal variation so open ground isn't uniform from the air.
+  alb *= 0.88 + 0.24 * fbm3(wp / 180.0);
+
+  // ---- water: USGS hydrography where available, else land cover water, else sea ----
+  float water = 0.0;
+  if (uHasWater > 0.5) {
+    float wm = texture2D(uWater, vUv * uWaterXf.zw + uWaterXf.xy).r;
+    water = smoothstep(0.45, 0.6, wm + (vnoise(wp / 1.7) - 0.5) * 0.08);
+    float bank = smoothstep(0.08, 0.45, wm) * (1.0 - water);
+    alb = mix(alb, toLin(mat(GRAVEL, wp, 1.8, far).rgb) * 0.75, bank * 0.8); // wet bank
+  } else if (id == 8.0) water = 1.0;
   water = max(water, smoothstep(0.3, 0.7, vSea));
 
-  // ---- micro variation (grass tufts, sand ripples, field patches) ----
-  float v = octave(wp, 220.0, dist) * 0.10 + octave(wp, 40.0, dist) * 0.09 + octave(wp, 7.0, dist) * 0.08
-          + octave(wp, 1.3, dist) * 0.10 * uDetail + octave(wp, 0.25, dist) * 0.07 * uDetail;
-  base *= 1.0 + v;
-
-  // Steep ground shows rock; sand-coloured rock in deserts.
-  float rock = smoothstep(0.16, 0.30, slope + octave(wp, 5.0, dist) * 0.12);
-  vec3 rockCol = mix(vec3(0.53, 0.51, 0.49), vec3(0.66, 0.55, 0.43), bareW);
-  rockCol *= 1.0 + octave(wp, 2.0, dist) * 0.25 + octave(wp, 12.0, dist) * 0.15;
-  base = mix(base, rockCol, rock);
-
-  // ---- lighting ----
-  float ndl = dot(n, uSun);
-  float sun = smoothstep(-0.05, 0.9, ndl);
+  // ---- lighting (linear) ----
+  vec3 sunCol = vec3(1.0, 0.94, 0.84) * 2.6;
+  vec3 skyCol = vec3(0.50, 0.62, 0.80) * 0.75;
+  float ndl = max(dot(n, uSun), 0.0);
   float hemi = 0.5 + 0.5 * dot(n, up);
-  vec3 amb = mix(vec3(0.42, 0.40, 0.36), vec3(0.62, 0.72, 0.86), hemi);
-  vec3 col = base * (amb * 0.55 + vec3(1.0, 0.95, 0.86) * sun * 0.85);
+  vec3 col = alb * (sunCol * ndl * mix(1.0, ao, 0.4) + skyCol * hemi * ao + vec3(0.05, 0.045, 0.04) * (1.0 - hemi));
 
-  // ---- water: flat level surface with sky reflection ----
   if (water > 0.001) {
     vec3 V = normalize(-vView);
-    float wr = vnoise(wp / 3.0) * 0.6 + vnoise(wp / 0.7) * 0.4;
-    vec3 wn = normalize(up + (vec3(vnoise(wp / 2.0 + 3.1), vnoise(wp / 2.0 + 7.7), 0.0) - 0.5) * 0.04 * (1.0 - smoothstep(50.0, 400.0, dist)));
-    float fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(V, wn), 0.0, 1.0), 5.0);
-    vec3 deep = vec3(0.16, 0.39, 0.52) * (0.55 + 0.45 * max(dot(up, uSun), 0.0));
-    vec3 skyc = mix(uHaze, vec3(0.55, 0.72, 0.9), 0.5);
-    vec3 wc = mix(deep, skyc, fres);
-    vec3 R = reflect(-V, wn);
-    wc += vec3(1.0, 0.95, 0.85) * pow(max(dot(R, uSun), 0.0), 180.0) * 1.2;
-    wc *= 0.97 + wr * 0.06;
+    vec3 wn = normalize(up + (east * (vnoise(wp / 1.3) - 0.5) + north * (vnoise(wp / 1.3 + 9.0) - 0.5)) * 0.06 * (1.0 - smoothstep(30.0, 300.0, dist)));
+    float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(V, wn), 0.0, 1.0), 5.0);
+    vec3 body = vec3(0.035, 0.055, 0.05);
+    vec3 skyR = mix(toLin(uHaze), vec3(0.25, 0.40, 0.65), 0.4);
+    vec3 wc = mix(body * (0.6 + 0.4 * max(dot(up, uSun), 0.0)) * 2.0, skyR, fres);
+    vec3 Rv = reflect(-V, wn);
+    wc += sunCol * pow(max(dot(Rv, uSun), 0.0), 400.0) * 3.0;
     col = mix(col, wc, water);
   }
 
   // ---- aerial perspective ----
   float fog = 1.0 - exp(-dist * uFogDensity);
-  col = mix(col, uHaze, clamp(fog, 0.0, 1.0));
-  gl_FragColor = vec4(col, 1.0);
+  col = mix(col, toLin(uHaze) * 1.15, clamp(fog, 0.0, 1.0));
+
+  // tone map + gamma
+  col = col / (1.0 + col * 0.35);
+  gl_FragColor = vec4(sqrt(max(col, 0.0)), 1.0);
 }`;
 
 export const skyVertex = /* glsl */`

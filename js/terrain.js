@@ -2,8 +2,9 @@
 // rendered camera-relative so precision holds from orbit down to a footstep.
 import * as THREE from 'three';
 import { llhToEcef, enu, radiiAt, tileLat, tileLon, lonToTileX, latToTileY, sub, dot, len, A, D2R } from './geo.js';
-import { TERRARIUM_MAX_Z, USGS_Z, LC_MAX_Z } from './data.js';
+import { TERRARIUM_MAX_Z, USGS_Z, LC_MAX_Z, WATER_MIN_Z, WATER_MAX_Z } from './data.js';
 import { terrainVertex, terrainFragment, PALETTE } from './shaders.js';
+import { makeMaterialTextures } from './textures.js';
 
 const N = 32; // grid segments per tile edge
 
@@ -15,6 +16,14 @@ const BASINS = [
 function inBasin(latD, lonD) {
   for (const b of BASINS) if (latD > b[0] && latD < b[1] && lonD > b[2] && lonD < b[3]) return true;
   return false;
+}
+
+// 0 = humid, 1 = arid. Rough climate of the contiguous US from position (arid West, humid East
+// and Pacific Northwest coast).
+function aridity(latD, lonD) {
+  const west = Math.min(Math.max((-98 - lonD) / 6, 0), 1);
+  const pnw = Math.min(Math.max((latD - 42) / 3, 0), 1) * Math.min(Math.max((-120 - lonD) / 2, 0), 1);
+  return Math.max(0, west * (1 - pnw));
 }
 
 function sampleDem(v, u, t) {
@@ -75,13 +84,18 @@ export class Terrain {
       uDetail: { value: 1 },
       uPal: { value: PALETTE.map((c) => new THREE.Color().setHex(c, THREE.LinearSRGBColorSpace)) },
       uUseLc: { value: 1 },
+      uMat: { value: null },
+      uTime: { value: 0 },
     };
     this.frustum = new THREE.Frustum();
     this.tmpM = new THREE.Matrix4();
     this.tmpS = new THREE.Sphere();
     this.dummyLc = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
     this.dummyLc.needsUpdate = true;
+    this.dummyRelief = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.dummyRelief.needsUpdate = true;
   }
+  initMaterials() { if (!this.uniforms.uMat.value) this.uniforms.uMat.value = makeMaterialTextures(); }
 
   setOrigin(lat, lon) {
     this.origin = { lat, lon, ecef: llhToEcef(lat, lon, 0), enu: enu(lat, lon) };
@@ -199,6 +213,7 @@ export class Terrain {
     }
     this.visible.push(n);
     if (n.lcPending) this.attachLc(n);
+    if (n.waterPending) this.attachWater(n);
   }
 
   load(n, priority) {
@@ -304,6 +319,12 @@ export class Terrain {
         uLcXf: { value: new THREE.Vector4(0, 0, 1, 1) },
         uLcSize: { value: new THREE.Vector2(1, 1) },
         uHasLc: { value: 0 },
+        uRelief: { value: this.reliefTex(v) },
+        uReliefXf: { value: this.reliefXf(v, u0, t0, us) },
+        uWater: { value: this.dummyLc },
+        uWaterXf: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uHasWater: { value: 0 },
+        uArid: { value: aridity(lats[N >> 1] / D2R, lons[N >> 1] / D2R) },
         uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
       },
       vertexShader: terrainVertex,
@@ -315,8 +336,52 @@ export class Terrain {
     m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
     this.group.add(m);
     n.mesh = m; n.ready = true; n.demSrc = s.src; n.demZ = s.z;
-    n.lcPending = true;
+    n.lcPending = true; n.waterPending = n.z >= WATER_MIN_Z;
     this.attachLc(n);
+    if (n.waterPending) this.attachWater(n);
+  }
+
+  reliefTex(v) {
+    if (!v.relief) return this.dummyRelief;
+    if (!v.reliefTex) {
+      const t = new THREE.DataTexture(v.relief, v.w, v.h, THREE.RGBAFormat, THREE.UnsignedByteType);
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+      t.flipY = false; t.needsUpdate = true;
+      v.reliefTex = t;
+    }
+    return v.reliefTex;
+  }
+  reliefXf(v, u0, t0, us) {
+    if (v.centers) return new THREE.Vector4(u0, t0, us, us);
+    const k = (v.w - 1) / v.w, o = 0.5 / v.w;
+    return new THREE.Vector4(u0 * k + o, t0 * k + o, us * k, us * k);
+  }
+
+  attachWater(n) {
+    if (this.store.dead('w')) { n.waterPending = false; return; }
+    const z = Math.min(n.z, WATER_MAX_Z), sh = n.z - z;
+    const e = this.store.get('w', z, n.x >> sh, n.y >> sh);
+    if (e && e.state === 'ready') { this.applyWater(n, z, e); n.waterPending = false; return; }
+    if (e && e.state === 'failed') { n.waterPending = false; return; }
+    this.store.request('w', z, n.x >> sh, n.y >> sh, this.screenError(n) * 0.6);
+    for (let dz = z - 1; dz >= WATER_MIN_Z; dz--) {
+      const s2 = n.z - dz, a = this.store.get('w', dz, n.x >> s2, n.y >> s2);
+      if (a && a.state === 'ready') { if (n.waterZ !== dz) this.applyWater(n, dz, a); break; }
+    }
+  }
+  applyWater(n, z, e) {
+    const v = e.value;
+    if (!v.tex) {
+      const t = new THREE.DataTexture(v.data, v.w, v.h, THREE.RedFormat, THREE.UnsignedByteType);
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+      t.flipY = false; t.needsUpdate = true;
+      v.tex = t;
+    }
+    const sc = 2 ** (n.z - z), u = n.mesh.material.uniforms;
+    u.uWater.value = v.tex;
+    u.uWaterXf.value.set(n.x / sc - (n.x >> (n.z - z)), n.y / sc - (n.y >> (n.z - z)), 1 / sc, 1 / sc);
+    u.uHasWater.value = v.any > 0 ? 1 : 0;
+    n.waterZ = z;
   }
 
   attachLc(n) {
@@ -357,7 +422,7 @@ export class Terrain {
     if (n.children) for (const c of n.children) this.disposeNode(c);
     n.children = null;
     if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.material.dispose(); this.group.remove(n.mesh); }
-    n.mesh = null; n.ready = false; n.lcZ = undefined;
+    n.mesh = null; n.ready = false; n.lcZ = undefined; n.waterZ = undefined;
   }
 
   prune(n) {

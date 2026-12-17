@@ -73,6 +73,8 @@ $('drop').addEventListener('click', async () => {
     viewer = new Viewer($('view'), ui);
     setupTouch(viewer);
   }
+  ui.loading(true, 'Preparing ground materials…');
+  await new Promise((r) => setTimeout(r, 30));
   viewer.resize();
   viewer.dropIn(pin.lat, pin.lon);
 });

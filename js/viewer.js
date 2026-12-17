@@ -28,7 +28,7 @@ export class Viewer {
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 5e7);
     this.store = new DataStore();
     this.terrain = new Terrain(this.scene, this.store);
-    this.terrain.tau = isTouch ? 3.5 : 2.5;
+    this.terrain.tau = isTouch ? 3 : 2;
     this.baseTau = this.terrain.tau;
     const u = this.terrain.uniforms;
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.ShaderMaterial({
@@ -68,10 +68,11 @@ export class Viewer {
   // ---------- entry from the map ----------
   dropIn(latD, lonD) {
     const lat = latD * D2R, lon = lonD * D2R;
+    this.terrain.initMaterials();
     this.terrain.setOrigin(lat, lon);
     const E = enu(lat, lon);
-    // Sun from the south-southeast, 38° high (fixed, for clear relief shading).
-    const az = 150 * D2R, el = 38 * D2R;
+    // Sun from the southeast, 34° high (fixed, for clear relief shading).
+    const az = 140 * D2R, el = 34 * D2R;
     const s = [0, 1, 2].map((i) => Math.cos(el) * (Math.sin(az) * E.e[i] + Math.cos(az) * E.n[i]) + Math.sin(el) * E.u[i]);
     this.terrain.uniforms.uSun.value.set(s[0], s[1], s[2]).normalize();
     Object.assign(this.fly, { lat, lon, th: 0, dist: 25000, heading: 0, pitch: 60 * D2R });
