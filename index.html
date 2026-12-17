@@ -40,12 +40,14 @@
       <button id="btn-walk" aria-pressed="false">Walk</button>
       <button id="btn-fly" aria-pressed="true">Fly</button>
     </div>
+    <button id="btn-data" class="chip" aria-pressed="false" title="Show the measured lidar data behind the trees">Data</button>
   </header>
   <footer class="hud">
     <div id="hud-elev"></div>
     <div id="hud-alt"></div>
+    <div id="hud-trees"></div>
     <details><summary id="hud-src"></summary>
-      <p>Elevation: USGS 3D Elevation Program; Terrain Tiles on AWS (Mapzen, USGS, others). Land cover: © ESA WorldCover project 2021, contains modified Copernicus Sentinel data. Map: © OpenStreetMap contributors, OpenFreeMap.</p>
+      <p>Elevation: USGS 3D Elevation Program; Terrain Tiles on AWS (Mapzen, USGS, others). Land cover: USGS NLCD; © ESA WorldCover project 2021, contains modified Copernicus Sentinel data. Trees: USGS 3DEP lidar point clouds (Entwine Point Tiles on AWS); vegetation types: LANDFIRE 2025 (USGS/USFS), 30 m map. Map: © OpenStreetMap contributors, OpenFreeMap.</p>
     </details>
   </footer>
   <p class="help desktop-only" data-for="walk">W A S D to walk · drag to look · Space to jump</p>

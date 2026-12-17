@@ -61,6 +61,16 @@ const ui = {
     $('hud-elev').textContent = h.elev == null ? 'Ground —' : `Ground ${fmtFt(h.elev)} · ${fmtM(h.elev)}`;
     $('hud-alt').textContent = h.agl == null ? '' : `You are ${fmtDist(h.agl)} above it`;
     $('hud-src').textContent = `${h.dem} · ${h.lc}${h.busy ? ' · loading' : ''}`;
+    const t = h.trees, el = $('hud-trees');
+    if (!t || (!t.count && !t.pending && !t.none)) el.textContent = '';
+    else if (!t.count && t.pending) el.textContent = 'Trees: reading lidar…';
+    else if (!t.count) el.textContent = 'Trees: no lidar survey here, so none shown';
+    else {
+      const sv = t.surveys.map(([n, y]) => `${n}${y ? ' (' + y + ')' : ''}`).join(', ');
+      el.textContent = document.body.classList.contains('data-on')
+        ? `${t.count.toLocaleString()} trees and shrubs measured by lidar · survey ${sv} · colours = height above ground (blue low, red 30 m+) · ${t.species.length ? 'type mapped by LANDFIRE 30 m: ' + t.species.slice(0, 2).join('; ') : 'LANDFIRE type map unavailable, shape from height only'}`
+        : `${t.count.toLocaleString()} trees measured by lidar${t.pending ? ' · reading more…' : ''}`;
+    }
   },
 };
 
@@ -84,6 +94,12 @@ $('back').addEventListener('click', () => {
   picker?.map.resize();
 });
 $('btn-walk').addEventListener('click', () => viewer?.setMode('walk'));
+$('btn-data').addEventListener('click', () => {
+  const on = !document.body.classList.contains('data-on');
+  document.body.classList.toggle('data-on', on);
+  $('btn-data').setAttribute('aria-pressed', on);
+  viewer?.trees.setShowData(on);
+});
 $('btn-fly').addEventListener('click', () => viewer?.setMode('fly'));
 
 // ---- on-screen walking controls (thumbstick + jump) ----

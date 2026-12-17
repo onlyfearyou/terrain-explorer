@@ -1,0 +1,253 @@
+// Measured trees and shrubs near the viewer, drawn from the lidar results of js/lidar.js.
+// Each tree sits at its measured position with its measured height and crown width; the shape
+// family and leaf colour come from the LANDFIRE 30 m vegetation map and today's date.
+import * as THREE from 'three';
+import { llhToEcef, enu, lonToTileX, latToTileY, D2R, A } from './geo.js';
+
+const TREE_Z = 16;
+const RANGE = 1;           // tiles around the viewer's tile (3 x 3 z16 tiles, ~1.8 km across)
+const MAX_ALT = 1500;      // metres above ground; higher up the ground shader's canopy colour takes over
+
+// form ids (see data/evt-forms.json): 1 broadleaf, 2 riparian (cottonwood/willow), 3 oak, 4 pine,
+// 5 fir/spruce, 6 juniper/pinyon, 7 aspen/birch, 8 deciduous shrub, 9 evergreen shrub
+const FORMS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+const DECIDUOUS = new Set([1, 2, 3, 7, 8]);
+
+function season() {
+  const m = new Date().getMonth(); // 0 = Jan
+  if (m <= 2 || m === 11) return 'winter';
+  if (m === 9 || m === 10) return 'autumn';
+  if (m === 3) return 'spring';
+  return 'summer';
+}
+
+function crownGeo(kind) {
+  // unit tree: base at y=0, top at y=1, crown radius 1 (x/z), trunk included
+  const parts = [];
+  const trunk = (top, r) => { const g = new THREE.CylinderGeometry(r * 0.7, r, top, 5, 1, true); g.translate(0, top / 2, 0); return g; };
+  const blob = (y0, y1, detail = 0) => {
+    const g = new THREE.IcosahedronGeometry(1, detail);
+    g.scale(1, (y1 - y0) / 2, 1); g.translate(0, (y0 + y1) / 2, 0);
+    return g;
+  };
+  if (kind === 'cone') { parts.push(trunk(0.25, 0.07)); const c = new THREE.ConeGeometry(1, 0.88, 7, 2); c.translate(0, 0.12 + 0.44, 0); parts.push(c); }
+  else if (kind === 'pine') { parts.push(trunk(0.6, 0.06)); parts.push(blob(0.45, 1, 0)); }
+  else if (kind === 'juniper') { parts.push(trunk(0.25, 0.1)); parts.push(blob(0.12, 1, 0)); }
+  else if (kind === 'shrub') { parts.push(blob(0, 1, 0)); }
+  else if (kind === 'narrow') { parts.push(trunk(0.45, 0.06)); parts.push(blob(0.3, 1, 0)); }
+  else { parts.push(trunk(0.45, 0.05)); parts.push(blob(0.3, 1, 0)); }
+  // colour attribute: trunk dark, crown white (tinted per instance)
+  const geos = parts.map((g, i) => {
+    g = g.toNonIndexed();
+    const n = g.attributes.position.count, c = new Float32Array(n * 3);
+    const isTrunk = parts.length > 1 && i === 0;
+    for (let k = 0; k < n; k++) { const v = isTrunk ? 0.45 : 1; c[k * 3] = v; c[k * 3 + 1] = isTrunk ? 0.4 : 1; c[k * 3 + 2] = isTrunk ? 0.36 : 1; }
+    g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+    g.deleteAttribute('uv');
+    return g;
+  });
+  const merged = mergeGeos(geos);
+  merged.computeVertexNormals();
+  return merged;
+}
+function mergeGeos(geos) {
+  let n = 0; for (const g of geos) n += g.attributes.position.count;
+  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+  let o = 0;
+  for (const g of geos) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
+  const m = new THREE.BufferGeometry();
+  m.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  m.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return m;
+}
+const SHAPE = { 1: 'broad', 2: 'broad', 3: 'broad', 4: 'pine', 5: 'cone', 6: 'juniper', 7: 'narrow', 8: 'shrub', 9: 'shrub' };
+
+// Leaf colour by form and season (sRGB 0-1). Bare deciduous trees in winter show twig grey-brown.
+function leafColour(form, ever, s) {
+  const deciduous = !ever && DECIDUOUS.has(form);
+  if (deciduous && s === 'winter') return form === 8 ? [0.55, 0.48, 0.40] : [0.62, 0.56, 0.50];
+  if (deciduous && s === 'autumn') {
+    if (form === 2 || form === 7) return [0.78, 0.62, 0.22]; // cottonwood, aspen: gold
+    if (form === 3) return [0.55, 0.32, 0.16];               // oak: russet
+    if (form === 8) return [0.60, 0.45, 0.25];
+    return [0.72, 0.45, 0.18];
+  }
+  switch (form) {
+    case 4: return [0.20, 0.30, 0.16];
+    case 5: return [0.13, 0.22, 0.13];
+    case 6: return [0.26, 0.32, 0.20];
+    case 9: return [0.38, 0.40, 0.30];
+    case 8: return [0.36, 0.42, 0.24];
+    case 2: return s === 'spring' ? [0.48, 0.58, 0.28] : [0.32, 0.44, 0.20];
+    default: return s === 'spring' ? [0.42, 0.55, 0.26] : [0.24, 0.36, 0.17];
+  }
+}
+
+export class Trees {
+  constructor(scene, store, terrain) {
+    this.scene = scene; this.store = store; this.terrain = terrain;
+    this.group = new THREE.Group(); scene.add(this.group);
+    this.tiles = new Map(); // key -> {group, data, offset, ready}
+    this.geos = {};
+    for (const k of new Set(Object.values(SHAPE))) this.geos[k] = crownGeo(k);
+    this.mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    // Bare winter crowns: see-through twigs (dithered, so no sorting cost).
+    this.bareMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, transparent: false, alphaHash: true, opacity: 0.75 });
+    // The renderer outputs linear values (the terrain shader does its own tone mapping and gamma),
+    // so the tree materials apply the same curve.
+    const gammaFix = (sh) => {
+      sh.fragmentShader = sh.fragmentShader.replace('#include <colorspace_fragment>',
+        '#include <colorspace_fragment>\n  gl_FragColor.rgb = gl_FragColor.rgb / (1.0 + gl_FragColor.rgb * 0.35);\n  gl_FragColor.rgb = sqrt(max(gl_FragColor.rgb, 0.0));');
+    };
+    this.mat.onBeforeCompile = gammaFix; this.bareMat.onBeforeCompile = gammaFix;
+    this.ptsMat = new THREE.PointsMaterial({ size: 2.5, sizeAttenuation: false, vertexColors: true });
+    this.showData = false;
+    this.season = season();
+    this.info = null;
+    this.hemi = new THREE.HemisphereLight(0xbcd2f0, 0x6b5a45, 1.1);
+    this.sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
+    scene.add(this.hemi, this.sun, this.sun.target);
+  }
+
+  setSun(s, up) {
+    this.sun.position.set(s[0] * 1000, s[1] * 1000, s[2] * 1000);
+    this.sun.target.position.set(0, 0, 0);
+    this.hemi.position.set(up[0], up[1], up[2]);
+  }
+
+  setShowData(on) {
+    this.showData = on;
+    for (const t of this.tiles.values()) {
+      if (t.meshes) for (const m of t.meshes) m.visible = !on;
+      if (t.points) t.points.visible = on;
+    }
+  }
+
+  update(camEcef, latR, lonR, alt) {
+    const want = new Set();
+    const active = alt < MAX_ALT;
+    if (active) {
+      const fx = lonToTileX(lonR, TREE_Z), fy = latToTileY(latR, TREE_Z);
+      const tx = Math.floor(fx), ty = Math.floor(fy);
+      for (let dy = -RANGE; dy <= RANGE; dy++) for (let dx = -RANGE; dx <= RANGE; dx++) {
+        const x = tx + dx, y = ty + dy, key = x + '/' + y;
+        want.add(key);
+        let t = this.tiles.get(key);
+        if (!t) { t = { x, y }; this.tiles.set(key, t); }
+        t.near = dx * dx + dy * dy <= 1; // your tile and the four beside it
+        if (!t.built) {
+          const d2 = dx * dx + dy * dy;
+          const e = this.store.request('v', TREE_Z, x, y, 2 - d2 * 0.2); // after the ground near you
+          if (e && e.state === 'ready' && e.value) this.build(t, e.value);
+          else if (e && e.state !== 'loading') t.built = true; // failed: nothing to show
+        }
+      }
+    }
+    for (const [key, t] of this.tiles) {
+      const on = want.has(key);
+      if (t.root) {
+        t.root.visible = on;
+        if (on) t.root.position.set(t.ecef[0] - camEcef[0], t.ecef[1] - camEcef[1], t.ecef[2] - camEcef[2]);
+      }
+      if (!on && t.root && ++t.idle > 600) this.dispose(key, t);
+      if (on) t.idle = 0;
+    }
+    this.info = this.summary(want);
+  }
+
+  summary(want) {
+    const surveys = new Map(); let count = 0, none = 0, species = new Set(), pending = 0, pendingNear = 0;
+    for (const key of want) {
+      const t = this.tiles.get(key);
+      if (!t || !t.built) { pending++; if (t && t.near) pendingNear++; continue; }
+      if (!t.data || t.data.none) { none++; continue; }
+      count += t.data.count;
+      surveys.set(t.data.survey, t.data.year);
+      if (t.data.species) species.add(t.data.species);
+    }
+    return { count, surveys: [...surveys], species: [...species], none, pending, pendingNear };
+  }
+
+  build(t, v) {
+    t.built = true; t.data = v; t.idle = 0;
+    if (v.none) return;
+    // Line lidar heights up with the terrain's datum using the ground samples.
+    const k = Math.cos(Math.atan(Math.sinh(v.cy / A)));
+    const toLL = (mx, my) => [Math.atan(Math.sinh(my / A)), mx / A];
+    const diffs = [];
+    for (let i = 0; i < v.samples.length; i += 3) {
+      const [la, lo] = toLL(v.cx + v.samples[i], v.cy + v.samples[i + 1]);
+      const g = this.terrain.heightAt(la, lo, true);
+      if (g) diffs.push(g.h - v.samples[i + 2]);
+    }
+    if (!diffs.length) { t.built = false; return; } // terrain not ready yet: try again next frame
+    diffs.sort((a, b) => a - b);
+    const off = diffs[diffs.length >> 1];
+    const [clat, clon] = toLL(v.cx, v.cy);
+    const refH = v.samples.length ? v.samples[2] + off : 0;
+    t.ecef = llhToEcef(clat, clon, refH);
+    const E = enu(clat, clon);
+    const root = new THREE.Group();
+    // rotate local ENU (x east, y up, z south) into ECEF
+    const m = new THREE.Matrix4().makeBasis(
+      new THREE.Vector3(...E.e), new THREE.Vector3(...E.u), new THREE.Vector3(-E.n[0], -E.n[1], -E.n[2]));
+    root.quaternion.setFromRotationMatrix(m);
+    root.matrixAutoUpdate = true;
+    t.root = root; t.meshes = [];
+    const tr = v.trees, n = tr.length / 7;
+    const byShape = {};
+    const bareNow = this.season === 'winter';
+    for (let i = 0; i < n; i++) {
+      const f = tr[i * 7 + 5], bare = bareNow && !tr[i * 7 + 6] && DECIDUOUS.has(f);
+      const s = (SHAPE[f] || 'broad') + (bare ? ':bare' : '');
+      (byShape[s] ||= []).push(i);
+    }
+    const M = new THREE.Matrix4(), q = new THREE.Quaternion(), S = new THREE.Vector3(), P = new THREE.Vector3(), C = new THREE.Color();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    for (const s in byShape) {
+      const ids = byShape[s];
+      const [shape, bare] = s.split(':');
+      const im = new THREE.InstancedMesh(this.geos[shape], bare ? this.bareMat : this.mat, ids.length);
+      ids.forEach((i, j) => {
+        const o = i * 7, h = tr[o + 3], cr = tr[o + 4], form = tr[o + 5], ever = tr[o + 6];
+        const seed = Math.sin(i * 12.9898 + v.cx * 0.001) * 43758.5453; const r1 = seed - Math.floor(seed);
+        P.set(tr[o] * k, tr[o + 2] + off - refH - 0.1, -tr[o + 1] * k);
+        q.setFromAxisAngle(yAxis, r1 * Math.PI * 2);
+        S.set(cr, h, cr);
+        M.compose(P, q, S);
+        im.setMatrixAt(j, M);
+        const c = leafColour(form, ever, this.season);
+        const jit = 0.85 + r1 * 0.3;
+        C.setRGB(c[0] * jit, c[1] * jit, c[2] * jit, THREE.SRGBColorSpace);
+        im.setColorAt(j, C);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      im.frustumCulled = false;
+      im.visible = !this.showData;
+      root.add(im); t.meshes.push(im);
+    }
+    // Data overlay: the raw vegetation returns, coloured by measured height above ground.
+    const p = v.pts, np = p.length / 4;
+    const pos = new Float32Array(np * 3), col = new Float32Array(np * 3);
+    for (let i = 0; i < np; i++) {
+      pos[i * 3] = p[i * 4] * k; pos[i * 3 + 1] = p[i * 4 + 2] + p[i * 4 + 3] + off - refH; pos[i * 3 + 2] = -p[i * 4 + 1] * k;
+      const hn = Math.min(1, p[i * 4 + 3] / 30);
+      C.setHSL(0.66 - hn * 0.66, 0.9, 0.5);
+      col[i * 3] = C.r; col[i * 3 + 1] = C.g; col[i * 3 + 2] = C.b;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    t.points = new THREE.Points(g, this.ptsMat);
+    t.points.frustumCulled = false;
+    t.points.visible = this.showData;
+    root.add(t.points);
+    this.group.add(root);
+  }
+
+  dispose(key, t) {
+    if (t.root) { this.group.remove(t.root); t.points?.geometry.dispose(); for (const m of t.meshes) m.dispose(); }
+    this.tiles.delete(key);
+  }
+}

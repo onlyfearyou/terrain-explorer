@@ -1,3 +1,4 @@
+import { Trees } from './trees.js';
 // 3D viewer: renderer, camera modes (walk / fly), input, HUD.
 import * as THREE from 'three';
 import { DataStore, LC_NAMES, lcProvider } from './data.js';
@@ -29,6 +30,7 @@ export class Viewer {
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 5e7);
     this.store = new DataStore();
     this.terrain = new Terrain(this.scene, this.store);
+    this.trees = new Trees(this.scene, this.store, this.terrain);
     this.terrain.renderer = this.renderer;
     this.terrain.tau = isTouch ? 7 : 5; // px per grid cell; relief normal maps carry the finer detail
     this.baseTau = this.terrain.tau;
@@ -79,6 +81,7 @@ export class Viewer {
     const az = 140 * D2R, el = 34 * D2R;
     const s = [0, 1, 2].map((i) => Math.cos(el) * (Math.sin(az) * E.e[i] + Math.cos(az) * E.n[i]) + Math.sin(el) * E.u[i]);
     this.terrain.uniforms.uSun.value.set(s[0], s[1], s[2]).normalize();
+    this.trees.setSun(s, E.u);
     Object.assign(this.fly, { lat, lon, th: 0, dist: 650, heading: 0, pitch: 38 * D2R });
     Object.assign(this.walk, { lat, lon, feet: 0, yaw: 0, pitch: 0, vz: 0, grounded: true });
     this.setMode('walk', true);
@@ -219,6 +222,8 @@ export class Viewer {
     const camEcef = this.mode === 'walk' ? this.stepWalk(dt) : this.stepFly(dt);
 
     this.terrain.update(this.camera, camEcef, this.vh, this.agl || 0);
+    const tl = this.mode === 'walk' ? this.walk : this.fly;
+    this.trees.update(camEcef, tl.lat, tl.lon, this.agl || 0);
     this.store.pump();
     this.frameNo = (this.frameNo || 0) + 1;
     if (!this.loading) this.renderer.render(this.scene, this.camera);
@@ -249,7 +254,8 @@ export class Viewer {
     // Everything within ~4 km must be final; distant tiles get up to 25 s more, then may finish
     // streaming after the reveal (far away, so it isn't noticeable).
     const elapsed = performance.now() - L.t;
-    const pending = this.terrain.wantsNear + (elapsed < 25000 ? this.terrain.wants : 0);
+    const treesPending = this.trees.info && elapsed < 70000 ? this.trees.info.pendingNear : 0; // measured trees load before the reveal too
+    const pending = this.terrain.wantsNear + (elapsed < 25000 ? this.terrain.wants : 0) + treesPending;
     L.quiet = fine && pending === 0 && this.terrain.visible.length > 0 ? (L.quiet || 0) + 1 : 0;
     if (this.frameNo % 10 === 0) {
       L.peak = Math.max(L.peak || 1, pending);
@@ -360,7 +366,7 @@ export class Viewer {
     const lc = st.dead('l') ? 'land cover unavailable' : (LC_NAMES[lcProvider()] || 'land cover loading');
     this.ui.hud({
       elev, agl: this.mode === 'fly' ? this.agl : null, dem, lc,
-      busy: st.active + st.queue.size,
+      busy: st.active + st.queue.size, trees: this.trees.info,
     });
   }
 }

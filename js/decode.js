@@ -1,6 +1,7 @@
 // Streaming of raster data tiles (elevation + land cover) with a priority queue,
 // concurrency limit and LRU cache.
 import { tileBounds3857, tileLat, tileLon, radiiAt, D2R } from './geo.js';
+import { loadTrees } from './lidar.js';
 
 const TERRARIUM = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 // USGS 3DEP dynamic elevation service: best available (1 m lidar where flown).
@@ -87,6 +88,12 @@ async function lerc() {
     });
   }
   return lercPromise;
+}
+
+export async function decodeLerc(buf) {
+  const L = await lerc();
+  const pb = L.decode(buf);
+  return { w: pb.width, h: pb.height, data: pb.pixels[0] };
 }
 
 const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(256, 256) : document.createElement('canvas');
@@ -367,5 +374,5 @@ async function loadClasses(url, palette, signal, tries = 2, ms = 15000) {
   return { kind: 'lc', w: img.width, h: img.height, data: cls, any };
 }
 
-export const LOADERS = { t: loadTerrarium, u: loadUsgs, l: loadLandcover, w: loadWater };
+export const LOADERS = { t: loadTerrarium, u: loadUsgs, l: loadLandcover, w: loadWater, v: loadTrees };
 

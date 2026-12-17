@@ -77,3 +77,7 @@ body[data-mode="walk"] #jump { display: grid; }
 #fade.go { animation: fade .6s ease-out; }
 @keyframes fade { 0% { opacity: .85; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .spin, #fade.go { animation: none; } }
+
+#btn-data { margin-left: auto; padding: 0 14px; min-height: 44px; font-weight: 700; }
+#btn-data[aria-pressed="true"] { background: #fff; color: #16241c; }
+#hud-trees { font-size: 12px; opacity: .9; max-width: 34em; margin-top: 2px; }
