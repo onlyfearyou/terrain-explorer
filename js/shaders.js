@@ -68,6 +68,11 @@ uniform vec4 uWaterXf;
 uniform float uHasWater;
 uniform sampler2DArray uMat;
 uniform float uArid;
+uniform vec4 uG[23];
+uniform vec4 uGT[23];
+uniform vec4 uGC[23];
+uniform float uSeasonK;
+uniform float uDorm;
 uniform vec3 uSun;
 uniform vec3 uHaze;
 uniform float uFogDensity;
@@ -116,13 +121,25 @@ vec4 mat(float layer, vec2 wp, float scale, float far) {
 
 // Ground cover for a land cover class: two layers and their mix, plus the canopy colour seen from afar (forests).
 float pick(float humid, float arid) { return uArid > 0.5 ? arid : humid; }
-void classMat(float id, out float la, out float lb, out float mixB, out vec3 canopy, out float isForest) {
+void classMat(float id, out float la, out float lb, out float mixB, out vec3 canopy, out float isForest, out vec4 tintD) {
   float A = uArid;
-  la = pick(GRASS, DRY); lb = la; mixB = 0.0; canopy = vec3(0.0); isForest = 0.0;
+  la = pick(GRASS, DRY); lb = la; mixB = 0.0; canopy = vec3(0.0); isForest = 0.0; tintD = vec4(1.0, 1.0, 1.0, 0.0);
+  if (id >= 20.0 && id < 43.0) {
+    // LANDFIRE plant community -> ground class (table in data/ground-classes.json)
+    int i = int(id) - 20;
+    vec4 g = uG[i], t = uGT[i], c = uGC[i];
+    la = g.x; lb = g.y; mixB = g.z; isForest = g.w; tintD = t;
+    canopy = mix(c.rgb, vec3(0.36, 0.31, 0.26), c.w * uSeasonK * uDorm); // deciduous canopy is bare in winter
+    return;
+  }
+  if (id == 3.0 || id == 15.0 || id == 4.0 || id == 9.0) tintD.w = 1.0;
+  if (id == 12.0 || id == 14.0) tintD.w = 0.5;
   if (id == 1.0 || id == 12.0 || id == 13.0 || id == 14.0 || id == 10.0 || id == 16.0) {
     isForest = 1.0; la = FOREST; lb = pick(GRASS, DRY); mixB = 0.25;
     canopy = id == 13.0 ? vec3(0.17, 0.27, 0.16) : id == 12.0 ? vec3(0.27, 0.38, 0.19) : id == 16.0 ? vec3(0.30, 0.38, 0.21) : vec3(0.22, 0.32, 0.18);
     canopy = mix(canopy, canopy * vec3(1.1, 1.0, 0.8), A);
+    float decid = id == 12.0 ? 1.0 : id == 14.0 ? 0.5 : id == 16.0 ? 0.7 : 0.0;
+    canopy = mix(canopy, vec3(0.36, 0.31, 0.26), decid * uSeasonK * uDorm);
     if (id == 16.0) canopy = mix(canopy, vec3(0.40, 0.34, 0.17), A); // arid riparian woods (cottonwood bosque)
   } else if (id == 2.0) { la = pick(DRY, DESERT); lb = DRY; mixB = 0.35; }
   else if (id == 3.0 || id == 11.0) { la = pick(GRASS, DRY); lb = DESERT; mixB = 0.2 * A; }
@@ -205,14 +222,14 @@ void main() {
 
   gSoft = mix(0.35, 2.0, smoothstep(30.0, 400.0, dist));
   float sc = 2.2;
-  float la, lb, mixB, isForest; vec3 canopy;
-  classMat(id1, la, lb, mixB, canopy, isForest);
+  float la, lb, mixB, isForest; vec3 canopy; vec4 tintD;
+  classMat(id1, la, lb, mixB, canopy, isForest, tintD);
   vec4 ground = mat(la, wp, sc, far);
   if (mixB > 0.01 && lb != la)
     ground = hblend(ground, mat(lb, wp, sc * 1.3, far), clamp(mixB + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0));
   if (w2 > 0.01 && id2 != id1) {
-    float la2, lb2, mixB2, isF2; vec3 can2;
-    classMat(id2, la2, lb2, mixB2, can2, isF2);
+    float la2, lb2, mixB2, isF2; vec3 can2; vec4 tint2;
+    classMat(id2, la2, lb2, mixB2, can2, isF2, tint2);
     vec4 g2 = mat(la2, wp, sc * 1.15, far);
     if (mixB2 > 0.01 && lb2 != la2)
       g2 = hblend(g2, mat(lb2, wp, sc * 1.3, far), clamp(mixB2 + (fbm3(wp / 25.0) - 0.5) * 0.9, 0.0, 1.0));
@@ -220,6 +237,7 @@ void main() {
     ground = hblend(ground, g2, t);
     isForest = mix(isForest, isF2, t);
     canopy = mix(canopy, can2, t);
+    tintD = mix(tintD, tint2, t);
   }
 
   // ---- ground engine: terrain features from the 1 m elevation decide the local material,
@@ -258,7 +276,14 @@ void main() {
     ground = hblend(ground, mat(SAND, wp, 1.6, far), bar);
     isForest *= 1.0 - smoothstep(0.8, 0.95, prox);
   }
-  vec3 alb = toLin(ground.rgb);
+  // class tint, then winter dormancy: living grass and herbs turn to straw
+  vec3 gc = ground.rgb * tintD.rgb;
+  float dormT = tintD.w * uDorm * uSeasonK * (1.0 - rockT);
+  if (dormT > 0.001) {
+    float lum = dot(gc, vec3(0.3, 0.5, 0.2));
+    gc = mix(gc, vec3(lum * 1.18 + 0.05, lum * 1.02 + 0.035, lum * 0.72), dormT * 0.85);
+  }
+  vec3 alb = toLin(gc);
   float wet = smoothstep(0.9, 0.99, prox + nz * 0.05);
   alb *= 1.0 - wet * 0.35;
 

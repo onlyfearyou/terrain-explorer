@@ -77,7 +77,7 @@ const NLCD_COLORS = [
   [0xb8, 0xd9, 0xeb, 16], // 90 woody wetlands
   [0x6c, 0x9f, 0xb8, 9],  // 95 emergent herbaceous wetlands
 ];
-export const LC_NAMES = { l: 'ESA WorldCover 10 m', n: 'USGS NLCD 30 m' };
+export const LC_NAMES = { e: 'ground from LANDFIRE plant communities 30 m', n: 'ground from USGS NLCD 30 m' };
 
 let lercPromise = null;
 async function lerc() {
@@ -296,17 +296,52 @@ async function loadUsgs(z, x, y, signal) {
   return { kind: 'usgs', w: G, h: G, data, min: mn, max: mx, centers: false, relief, feat };
 }
 
-const lcState = { wcFail: 0, wcOk: 0, last: null };
+const lcState = { evtFail: 0, evtOk: 0, last: null };
+const dataUrl = (f) => new URL('../data/' + f, import.meta.url);
+let groundP = null;
+// LANDFIRE plant community (EVT) -> ground class, and per-class dryness, from the data tables.
+const groundTables = () => groundP ||= Promise.all([
+  fetch(dataUrl('evt-ground.json')).then((r) => r.json()),
+  fetch(dataUrl('ground-classes.json')).then((r) => r.json()),
+]).then(([map, cls]) => {
+  const lut = new Uint8Array(10000), dorm = new Uint8Array(10000);
+  for (const k in map) { lut[+k] = map[k] >> 2; dorm[+k] = map[k] & 3; }
+  const dry = new Float32Array(64);
+  for (const k in cls) if (k[0] !== '_') dry[+k] = cls[k].dry;
+  return { lut, dorm, dry };
+});
+const EVT_URL = (z, x, y) => 'https://lfps.usgs.gov/arcgis/rest/services/Landfire_LF2025/LF2025_EVT_CONUS/ImageServer/exportImage?' +
+  `bbox=${tileBounds3857(z, x, y).join(',')}&bboxSR=3857&imageSR=3857&size=256,256&format=lerc&interpolation=RSP_NearestNeighbor&f=image`;
+
+async function loadEvtGround(z, x, y, signal) {
+  const T = await groundTables();
+  const r = await fetchRetry(EVT_URL(z, x, y), signal, 2, 20000);
+  if (!r.ok) throw new Error('http ' + r.status);
+  const d = await decodeLerc(await r.arrayBuffer());
+  const n = d.w * d.h, cls = new Uint8Array(n);
+  let dsum = 0, dn = 0, any = 0;
+  for (let i = 0; i < n; i++) {
+    const c = d.data[i];
+    const g = c > 0 && c < 10000 ? T.lut[c] : 0;
+    cls[i] = g;
+    if (g) any++;
+    if (g >= 20) { dsum += T.dorm[c]; dn++; }
+  }
+  if (any < n * 0.02) throw new Error('outside LANDFIRE coverage');
+  // climate dormancy of the area (from LANDFIRE's climate-zone naming): 0 tropical, 0.5 warm temperate, 1 cool
+  return { kind: 'lc', w: d.w, h: d.h, data: cls, any, dorm: dn ? dsum / dn / 2 : 1, dryTab: T.dry };
+}
+
 async function loadLandcover(z, x, y, signal) {
-  if (lcState.wcOk || lcState.wcFail < 3) {
+  if (lcState.evtOk || lcState.evtFail < 4) {
     try {
-      const v = await loadClasses(WORLDCOVER(z, x, y), LC_COLORS, signal, 1, 8000);
-      lcState.wcOk++; lcState.last = 'l'; v.provider = 'l';
+      const v = await loadEvtGround(z, x, y, signal);
+      lcState.evtOk++; lcState.last = 'e'; v.provider = 'e';
       return fillDeveloped(v, z, x);
-    } catch (e) { lcState.wcFail++; }
+    } catch (e) { if (signal?.aborted) throw e; lcState.evtFail++; }
   }
   const v = await loadClasses(NLCD(z, x, y), NLCD_COLORS, signal);
-  lcState.last = 'n'; v.provider = 'n';
+  lcState.last = 'n'; v.provider = 'n'; v.dorm = 1;
   return fillDeveloped(v, z, x);
 }
 
@@ -322,9 +357,11 @@ function fillDeveloped(v, z, x) {
       const c = data[i];
       if (c === 0 || c === 5 || c === 8 || c === 7) continue;
       nat++;
-      if (c === 2 || c === 6) dry++; else if (c === 3) dry += 0.5;
+      if (c >= 20) dry += v.dryTab ? v.dryTab[c] : 0;
+      else if (c === 2 || c === 6) dry++; else if (c === 3) dry += 0.5;
     }
     v.arid = nat > 20 ? dry / nat : -1;
+    delete v.dryTab;
   }
   let dev = 0;
   for (let i = 0; i < data.length; i++) if (data[i] === 5) dev++;

@@ -21,6 +21,11 @@ function inBasin(latD, lonD) {
 
 // 0 = humid, 1 = arid. Rough climate of the contiguous US from position (arid West, humid East
 // and Pacific Northwest coast).
+// How far into winter dormancy the date is (northern hemisphere, mainland US).
+function winterness(d) {
+  return [1, 1, 0.6, 0.25, 0, 0, 0, 0, 0, 0.25, 0.6, 1][d.getMonth()];
+}
+
 // Dryness used only until the measured value (from land cover, see aridAt) has loaded.
 function aridityGuess(latD, lonD) {
   const west = Math.min(Math.max((-98 - lonD) / 6, 0), 1);
@@ -88,7 +93,21 @@ export class Terrain {
       uUseLc: { value: 1 },
       uMat: { value: null },
       uTime: { value: 0 },
+      // ground classes 20..42 from data/ground-classes.json
+      uG: { value: Array.from({ length: 23 }, () => new THREE.Vector4()) },
+      uGT: { value: Array.from({ length: 23 }, () => new THREE.Vector4(1, 1, 1, 0)) },
+      uGC: { value: Array.from({ length: 23 }, () => new THREE.Vector4()) },
+      uSeasonK: { value: winterness(new Date()) },
     };
+    fetch(new URL('../data/ground-classes.json', import.meta.url)).then((r) => r.json()).then((t) => {
+      for (const k in t) {
+        const i = +k - 20; if (!(i >= 0 && i < 23)) continue;
+        const c = t[k];
+        this.uniforms.uG.value[i].set(c.a, c.b, c.mix, c.forest);
+        this.uniforms.uGT.value[i].set(c.tint[0], c.tint[1], c.tint[2], c.dorm);
+        this.uniforms.uGC.value[i].set(c.canopy[0], c.canopy[1], c.canopy[2], c.decid);
+      }
+    }).catch(() => {});
     this.frustum = new THREE.Frustum();
     this.tmpM = new THREE.Matrix4();
     this.tmpS = new THREE.Sphere();
@@ -484,6 +503,7 @@ export class Terrain {
         uLcXf: { value: new THREE.Vector4(0, 0, 1, 1) },
         uLcSize: { value: new THREE.Vector2(1, 1) },
         uHasLc: { value: 0 },
+        uDorm: { value: 1 },
         uRelief: { value: this.reliefTex(v) },
         uFeat: { value: this.featTex(v) },
         uLidar: { value: s.src === 'u' ? 1 : 0 },
@@ -595,6 +615,7 @@ export class Terrain {
     u.uLcXf.value.set(n.x / sc - x, n.y / sc - y, 1 / sc, 1 / sc);
     u.uLcSize.value.set(e.value.w, e.value.h);
     u.uHasLc.value = e.value.any > 0 ? 1 : 0;
+    u.uDorm.value = e.value.dorm ?? 1;
     n.lcZ = z;
     n.lcPending = stillPending;
   }
