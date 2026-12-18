@@ -32,6 +32,7 @@ export class Viewer {
     this.terrain = new Terrain(this.scene, this.store);
     this.trees = new Trees(this.scene, this.store, this.terrain);
     this.terrain.renderer = this.renderer;
+    try { this.trees.init(this.renderer); } catch (e) { console.warn('3D trees unavailable', e); }
     this.terrain.tau = isTouch ? 7 : 5; // px per grid cell; relief normal maps carry the finer detail
     this.baseTau = this.terrain.tau;
     const u = this.terrain.uniforms;

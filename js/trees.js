@@ -4,6 +4,40 @@
 import * as THREE from 'three';
 import { llhToEcef, enu, lonToTileX, latToTileY, D2R, A } from './geo.js';
 import { makeAtlas, CELLS } from './treesprites.js';
+import { buildTree, makeFoliageTexture, TREE_VS, TREE_FS } from './treemodels.js';
+
+// Tree model kinds: [family, has leaves]. Index = impostor atlas cell.
+const KINDS = [['cottonwood', 0], ['cottonwood', 1], ['hardwood', 0], ['hardwood', 1], ['aspen', 0], ['aspen', 1], ['fir', 1], ['pine', 1],
+  ['juniper', 1], ['shrub', 0], ['shrub', 1], ['tropical', 1], ['mangrove', 1], ['generic', 1]];
+const NEAR = 60; // metres: closer trees are full 3D models, farther ones their pictures
+const NEAR_MAX = 260; // most 3D trees drawn at once (phones)
+function kindOf(form, ever, bare) {
+  switch (form) {
+    case 2: return bare ? 0 : 1;
+    case 1: case 3: return ever ? 11 : bare ? 2 : 3;
+    case 7: return bare ? 4 : 5;
+    case 5: return 6;
+    case 4: return 7;
+    case 6: return 8;
+    case 8: return bare ? 9 : 10;
+    case 9: return 10;
+    case 10: return 12;
+    default: return 13;
+  }
+}
+// foliage colour (display sRGB) per kind and season
+function kindColour(kind, s) {
+  const fam = KINDS[kind][0];
+  if (fam === 'fir') return [0.20, 0.30, 0.20];
+  if (fam === 'pine') return [0.30, 0.38, 0.22];
+  if (fam === 'juniper') return [0.34, 0.40, 0.28];
+  if (fam === 'tropical' || fam === 'mangrove') return [0.24, 0.36, 0.18];
+  if (fam === 'shrub') return s === 'autumn' ? [0.55, 0.45, 0.28] : [0.42, 0.45, 0.32];
+  if (s === 'autumn') return fam === 'cottonwood' || fam === 'aspen' ? [0.82, 0.66, 0.24] : [0.72, 0.42, 0.18];
+  if (s === 'spring') return [0.48, 0.60, 0.30];
+  return [0.32, 0.45, 0.22];
+}
+const BARK = { aspen: [0.82, 0.80, 0.74], cottonwood: [0.55, 0.51, 0.47], fir: [0.42, 0.34, 0.28], pine: [0.52, 0.38, 0.28], mangrove: [0.44, 0.38, 0.31] };
 
 const TREE_Z = 16;
 const TMP_C = new THREE.Color();
@@ -97,7 +131,7 @@ export class Trees {
     this.season = season();
     this.atlas = makeAtlas(this.season);
     this.spriteMat = new THREE.ShaderMaterial({
-      uniforms: { uAtlas: { value: this.atlas.tex }, uCols: { value: this.atlas.cols }, uSideV: { value: this.atlas.sideV } },
+      uniforms: { uAtlas: { value: this.atlas.tex }, uCols: { value: this.atlas.cols }, uSideV: { value: this.atlas.sideV }, uNear: { value: 0 } },
       vertexShader: SPRITE_VS, fragmentShader: SPRITE_FS, alphaToCoverage: true, side: THREE.DoubleSide,
     });
     this.topMat = new THREE.ShaderMaterial({
@@ -105,12 +139,73 @@ export class Trees {
       vertexShader: SPRITE_VS, fragmentShader: SPRITE_FS, alphaToCoverage: true, side: THREE.DoubleSide,
     });
     this.info = null;
+    this.models = null; // built in init(renderer)
+    this.near = [];
     this.hemi = new THREE.HemisphereLight(0xbcd2f0, 0x6b5a45, 1.1);
     this.sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
     scene.add(this.hemi, this.sun, this.sun.target);
   }
 
+  // Build the 3D models and render their pictures (impostors) into the sprite atlas.
+  init(renderer) {
+    if (this.models) return;
+    const foliage = makeFoliageTexture();
+    this.models = KINDS.map(([fam, leaves], i) => {
+      const g = buildTree(fam, !!leaves, 1234 + i * 17);
+      const c = kindColour(i, this.season), b = BARK[fam] || [0.46, 0.40, 0.34];
+      const mat = new THREE.ShaderMaterial({
+        uniforms: { uFoliage: { value: foliage }, uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.6).normalize() }, uUpDir: { value: new THREE.Vector3(0, 1, 0) },
+          uBark: { value: new THREE.Vector3(...b) }, uNear: { value: 0 } },
+        vertexShader: TREE_VS, fragmentShader: TREE_FS, side: THREE.DoubleSide, alphaToCoverage: true,
+      });
+      return { g, mat, colour: c, crownR: g.userData.crownR };
+    });
+    // impostor atlas: side views (256x512) on top row, top views (256x256) below
+    const CW = 256, CH = 512, cols = KINDS.length;
+    const rt = new THREE.WebGLRenderTarget(CW * cols, CH + CW, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, samples: 4 });
+    const sc = new THREE.Scene(), cam = new THREE.OrthographicCamera(-0.5, 0.5, 1, 0, 0.1, 10);
+    const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear();
+    rt.scissorTest = true;
+    this.models.forEach((m, i) => {
+      const mesh = new THREE.Mesh(m.g, m.mat);
+      const col = m.colour;
+      const tmp = new THREE.ShaderMaterial({ uniforms: { ...m.mat.uniforms, uNear: { value: 0 } }, vertexShader: TREE_VS,
+        fragmentShader: TREE_FS.replace('alb = vCol *', `alb = vec3(${col[0]}, ${col[1]}, ${col[2]}) *`), side: THREE.DoubleSide });
+      mesh.material = tmp;
+      sc.add(mesh);
+      // side view: frame the unit-height model, width 1 (crown up to +-0.5)
+      const k = Math.max(1, m.crownR * 2.05); // keep wide crowns inside the cell
+      m.side = k;
+      cam.left = -0.5 * k; cam.right = 0.5 * k; cam.top = 1.02; cam.bottom = -0.02; cam.position.set(0, 0, 5); cam.lookAt(0, 0, 5 - 1); cam.updateProjectionMatrix();
+      rt.viewport.set(i * CW, CW, CW, CH); rt.scissor.set(i * CW, CW, CW, CH); renderer.setRenderTarget(rt);
+      renderer.render(sc, cam);
+      cam.left = -0.5 * k; cam.right = 0.5 * k; cam.top = 0.5 * k; cam.bottom = -0.5 * k; cam.position.set(0, 5, 0); cam.up.set(0, 0, -1); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+      rt.viewport.set(i * CW, 0, CW, CW); rt.scissor.set(i * CW, 0, CW, CW); renderer.setRenderTarget(rt);
+      renderer.render(sc, cam);
+      cam.up.set(0, 1, 0);
+      sc.remove(mesh); tmp.dispose();
+    });
+    rt.scissorTest = false; rt.viewport.set(0, 0, rt.width, rt.height); rt.scissor.set(0, 0, rt.width, rt.height);
+    renderer.setRenderTarget(prevRT); renderer.setClearColor(prevClear, prevA);
+    const u = this.spriteMat.uniforms;
+    u.uAtlas.value = rt.texture; u.uCols.value = cols; u.uSideV.value = CH / (CH + CW);
+    this.atlasRT = rt; this.useModels = true;
+    // instanced 3D meshes for the trees near the viewer
+    this.nearGroup = new THREE.Group(); this.group.add(this.nearGroup);
+    this.nearMeshes = this.models.map((m) => {
+      m.mat.uniforms.uNear.value = NEAR;
+      const im = new THREE.InstancedMesh(m.g, m.mat, NEAR_MAX);
+      im.count = 0; im.frustumCulled = false;
+      im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(NEAR_MAX * 3), 3);
+      this.nearGroup.add(im);
+      return im;
+    });
+    this.spriteMat.uniforms.uNear.value = NEAR;
+  }
+
   setSun(s, up) {
+    if (this.models) for (const m of this.models) { m.mat.uniforms.uSunDir.value.set(s[0], s[1], s[2]).normalize(); m.mat.uniforms.uUpDir.value.set(up[0], up[1], up[2]); }
     this.sun.position.set(s[0] * 1000, s[1] * 1000, s[2] * 1000);
     this.sun.target.position.set(0, 0, 0);
     this.hemi.position.set(up[0], up[1], up[2]);
@@ -155,6 +250,56 @@ export class Trees {
       if (on) t.idle = 0;
     }
     this.info = this.summary(want);
+    if (this.nearMeshes) this.updateNear(camEcef, active && !this.showData);
+  }
+
+  // The nearest trees (within NEAR metres) as full 3D models.
+  updateNear(camEcef, on) {
+    this.nearGroup.visible = on;
+    if (!on) return;
+    this.nearFrame = (this.nearFrame || 0) + 1;
+    if (this.nearAnchor && this.nearFrame % 6) {
+      const a = this.nearAnchor;
+      this.nearGroup.position.set(a[0] - camEcef[0], a[1] - camEcef[1], a[2] - camEcef[2]);
+      return;
+    }
+    const anchor = this.nearAnchor = camEcef.slice();
+    const cand = [];
+    const inv = new THREE.Matrix4(), cl = new THREE.Vector3();
+    for (const t of this.tiles.values()) {
+      if (!t.root || !t.bpos || !t.root.visible) continue;
+      // camera in the tile's local frame
+      t.root.updateMatrix();
+      const m = new THREE.Matrix4().compose(new THREE.Vector3(t.ecef[0] - anchor[0], t.ecef[1] - anchor[1], t.ecef[2] - anchor[2]), t.root.quaternion, new THREE.Vector3(1, 1, 1));
+      inv.copy(m).invert(); cl.set(0, 0, 0).applyMatrix4(inv);
+      const b = t.bpos, R2 = NEAR * NEAR;
+      for (let i = 0; i < t.n; i++) {
+        const dx = b[i * 3] - cl.x, dy = b[i * 3 + 1] - cl.y, dz = b[i * 3 + 2] - cl.z;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < R2) cand.push([d2, t, i, m]);
+      }
+    }
+    cand.sort((a, b) => a[0] - b[0]);
+    if (cand.length > NEAR_MAX * 1.5) cand.length = Math.floor(NEAR_MAX * 1.5);
+    for (const im of this.nearMeshes) im.count = 0;
+    const M = new THREE.Matrix4(), L = new THREE.Matrix4(), q = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0), P = new THREE.Vector3(), S = new THREE.Vector3();
+    for (const [, t, i, m] of cand) {
+      const k = t.kind[i * 2], im = this.nearMeshes[k];
+      if (im.count >= NEAR_MAX) continue;
+      const mdl = this.models[k];
+      const h = t.size[i * 2 + 1], w = Math.abs(t.size[i * 2]) / mdl.side; // metres per model unit, horizontally
+      const r1 = (Math.sin(i * 78.233 + t.x * 1.7) * 43758.5453) % 1;
+      q.setFromAxisAngle(Y, r1 * Math.PI * 2);
+      P.set(t.bpos[i * 3], t.bpos[i * 3 + 1], t.bpos[i * 3 + 2]); S.set(w, h, w);
+      L.compose(P, q, S);
+      M.multiplyMatrices(m, L);
+      im.setMatrixAt(im.count, M);
+      const c = mdl.colour, j = t.kind[i * 2 + 1];
+      im.instanceColor.setXYZ(im.count, c[0] * j, c[1] * j, c[2] * j);
+      im.count++;
+    }
+    for (const im of this.nearMeshes) { im.instanceMatrix.needsUpdate = true; im.instanceColor.needsUpdate = true; }
+    this.nearGroup.position.set(anchor[0] - camEcef[0], anchor[1] - camEcef[1], anchor[2] - camEcef[2]);
   }
 
   summary(want) {
@@ -206,18 +351,26 @@ export class Trees {
       const seed = Math.sin(i * 12.9898 + v.cx * 0.001) * 43758.5453, r1 = seed - Math.floor(seed);
       bpos[i * 3] = tr[o] * k; bpos[i * 3 + 1] = tr[o + 2] + off - refH - 0.15; bpos[i * 3 + 2] = -tr[o + 1] * k;
       const bare = winter && !ever && DECIDUOUS.has(form);
-      let c = CELLS.generic;
-      if (form === 5) c = CELLS.fir; else if (form === 4) c = CELLS.pine; else if (form === 6) c = CELLS.juniper;
-      else if (form === 8) c = bare ? CELLS.bareShrub : CELLS.shrub; else if (form === 9) c = CELLS.shrub;
-      else if (form === 10) c = CELLS.mangrove;
-      else if (form === 2) c = bare ? CELLS.bare : CELLS.gold;          // cottonwood / willow
-      else if (form === 7) c = bare ? CELLS.bareAspen : CELLS.gold;     // aspen / birch
-      else if (form === 1 || form === 3) c = ever ? CELLS.tropical : bare ? CELLS.bareOak : CELLS.broad;
-      // sprite width: conifers are painted narrow inside their cell, so they get the crown diameter as is
       const wd = form === 8 || form === 9 ? Math.min(cr * 2.1, h * 1.6 + 1) : Math.max(cr * 2.1, h * 0.25); // shrubs: crown no wider than its height allows
-      size[i * 2] = wd * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h; // random mirror so neighbours differ
+      let c;
+      if (this.useModels) {
+        c = kindOf(form, ever, bare);
+        const m = this.models[c];
+        // sprite width = cell width in metres: the model's crown (crownR of unit height) scaled to the measured crown
+        size[i * 2] = (wd / 2 / m.crownR) * m.side * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h;
+      } else {
+        c = CELLS.generic;
+        if (form === 5) c = CELLS.fir; else if (form === 4) c = CELLS.pine; else if (form === 6) c = CELLS.juniper;
+        else if (form === 8) c = bare ? CELLS.bareShrub : CELLS.shrub; else if (form === 9) c = CELLS.shrub;
+        else if (form === 10) c = CELLS.mangrove;
+        else if (form === 2) c = bare ? CELLS.bare : CELLS.gold;
+        else if (form === 7) c = bare ? CELLS.bareAspen : CELLS.gold;
+        else if (form === 1 || form === 3) c = ever ? CELLS.tropical : bare ? CELLS.bareOak : CELLS.broad;
+        size[i * 2] = wd * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h;
+      }
       cell[i * 2] = c; cell[i * 2 + 1] = 0.85 + r1 * 0.3; // tint jitter
     }
+    t.bpos = bpos; t.size = size; t.kind = cell; t.n = n2;
     const mk = (mat, top) => {
       const g = new THREE.InstancedBufferGeometry();
       const quad = top ? new Float32Array([-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5]) : new Float32Array([-0.5, 0, 0, 0.5, 0, 0, 0.5, 1, 0, -0.5, 1, 0]);
@@ -268,6 +421,7 @@ attribute vec2 iSize;
 attribute vec2 iCell;
 uniform float uCols;
 uniform float uAppear;
+uniform float uNear;
 uniform float uSideV;
 varying vec2 vUv;
 varying float vTint;
@@ -295,6 +449,7 @@ void main() {
   float steep = clamp(toCam.y / max(dist, 1e-3), 0.0, 1.0);
   vFade = (1.0 - smoothstep(0.6, 0.95, steep) * step(2.5, iSize.y) * 0.8) * uAppear;
 #endif
+  if (uNear > 0.0) vFade *= smoothstep(uNear * 0.8, uNear, dist); // near trees are drawn as 3D models
   vTint = iCell.y;
   gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(p, 1.0);
   #include <logdepthbuf_vertex>
