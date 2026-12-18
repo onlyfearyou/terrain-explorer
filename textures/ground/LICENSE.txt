@@ -1,0 +1,2 @@
+Ground textures: ambientCG.com (CC0 1.0 Universal), sets Grass004, Ground037, Ground033, Rock030, Ground048, Ground026, Rocks002, Ground054.
+Resized to 512 px; dryGrass is Ground037 colour-shifted; nh files pack normal X, normal Y and height.

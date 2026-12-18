@@ -92,6 +92,7 @@ export class Terrain {
       uPal: { value: PALETTE.map((c) => new THREE.Color().setHex(c, THREE.LinearSRGBColorSpace)) },
       uUseLc: { value: 1 },
       uMat: { value: null },
+      uMatN: { value: null },
       uTime: { value: 0 },
       // ground classes 20..42 from data/ground-classes.json
       uG: { value: Array.from({ length: 23 }, () => new THREE.Vector4()) },
@@ -118,7 +119,11 @@ export class Terrain {
     this.dummyFeat = new THREE.DataTexture(new Uint8Array([0, 128, 128, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
     this.dummyFeat.needsUpdate = true;
   }
-  initMaterials() { if (!this.uniforms.uMat.value) this.uniforms.uMat.value = makeMaterialTextures(); }
+  initMaterials() {
+    if (this.uniforms.uMat.value) return;
+    const m = makeMaterialTextures();
+    this.uniforms.uMat.value = m.color; this.uniforms.uMatN.value = m.normal;
+  }
 
   setOrigin(lat, lon) {
     this.origin = { lat, lon, ecef: llhToEcef(lat, lon, 0), enu: enu(lat, lon) };

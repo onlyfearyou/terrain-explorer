@@ -214,7 +214,8 @@ export class Trees {
       else if (form === 7) c = bare ? CELLS.bareAspen : CELLS.gold;     // aspen / birch
       else if (form === 1 || form === 3) c = ever ? CELLS.tropical : bare ? CELLS.bareOak : CELLS.broad;
       // sprite width: conifers are painted narrow inside their cell, so they get the crown diameter as is
-      size[i * 2] = Math.max(cr * 2.1, h * 0.25) * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h; // random mirror so neighbours differ
+      const wd = form === 8 || form === 9 ? Math.min(cr * 2.1, h * 1.6 + 1) : Math.max(cr * 2.1, h * 0.25); // shrubs: crown no wider than its height allows
+      size[i * 2] = wd * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h; // random mirror so neighbours differ
       cell[i * 2] = c; cell[i * 2 + 1] = 0.85 + r1 * 0.3; // tint jitter
     }
     const mk = (mat, top) => {

@@ -71,6 +71,7 @@ uniform sampler2D uWater;
 uniform vec4 uWaterXf;
 uniform float uHasWater;
 uniform sampler2DArray uMat;
+uniform sampler2DArray uMatN;
 uniform float uArid;
 uniform vec4 uG[23];
 uniform vec4 uGT[23];
@@ -102,6 +103,7 @@ varying float vSea;
 #define SNOW 6.0
 #define GRAVEL 7.0
 #define CANOPY 8.0
+#define DIRT 9.0
 
 float hash2(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vnoise(vec2 p) {
@@ -288,6 +290,13 @@ void main() {
     gc = mix(gc, vec3(lum * 1.18 + 0.05, lum * 1.02 + 0.035, lum * 0.72), dormT * 0.85);
   }
   vec3 alb = toLin(gc);
+  // surface relief of the photo-scanned material up close (pebbles, leaves, grass clumps)
+  float dnK = 1.0 - smoothstep(15.0, 120.0, dist);
+  if (dnK > 0.01) {
+    float dl = rockT > 0.5 ? ROCK : la;
+    vec2 dn = texture(uMatN, vec3(wp / (dl == ROCK ? 3.5 : sc), dl)).rg * 2.0 - 1.0;
+    n = normalize(n + (east * dn.x + north * dn.y) * 0.9 * dnK);
+  }
   float wet = smoothstep(0.9, 0.99, prox + nz * 0.05);
   alb *= 1.0 - wet * 0.35;
 

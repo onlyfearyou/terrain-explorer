@@ -3,7 +3,9 @@
 import * as THREE from 'three';
 
 export const SIZE = 512;
-export const LAYERS = ['grass', 'dryGrass', 'sand', 'rock', 'forestFloor', 'desertSoil', 'snow', 'gravel', 'canopy'];
+export const LAYERS = ['grass', 'dryGrass', 'sand', 'rock', 'forestFloor', 'desertSoil', 'snow', 'gravel', 'canopy', 'dirt'];
+// Layers replaced by real photo-scanned surfaces (CC0, ambientCG) once their images load.
+const PHOTO = ['grass', 'dryGrass', 'sand', 'rock', 'forestFloor', 'desertSoil', 'gravel', 'dirt'];
 
 function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
 
@@ -185,12 +187,50 @@ GEN.canopy = (n, r) => {
 
 export function makeMaterialTextures() {
   const data = new Uint8Array(SIZE * SIZE * 4 * LAYERS.length);
-  LAYERS.forEach((name, i) => data.set(GEN[name](makeNoise(101 + i * 7), rng(977 + i * 13)), i * SIZE * SIZE * 4));
+  LAYERS.forEach((name, i) => {
+    if (PHOTO.includes(name)) { data.fill(128, i * SIZE * SIZE * 4, (i + 1) * SIZE * SIZE * 4); return; } // photo arrives shortly
+    data.set(GEN[name](makeNoise(101 + i * 7), rng(977 + i * 13)), i * SIZE * SIZE * 4);
+  });
   const t = new THREE.DataArrayTexture(data, SIZE, SIZE, LAYERS.length);
   t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
   t.generateMipmaps = true; t.anisotropy = 8;
   t.needsUpdate = true;
-  return t;
+  // detail normals (x, y in rg), flat until the photo layers arrive
+  const nd = new Uint8Array(SIZE * SIZE * 4 * LAYERS.length);
+  for (let i = 0; i < nd.length; i += 4) { nd[i] = 128; nd[i + 1] = 128; nd[i + 2] = 255; nd[i + 3] = 255; }
+  const tn = new THREE.DataArrayTexture(nd, SIZE, SIZE, LAYERS.length);
+  tn.format = THREE.RGBAFormat; tn.type = THREE.UnsignedByteType;
+  tn.wrapS = tn.wrapT = THREE.RepeatWrapping;
+  tn.magFilter = THREE.LinearFilter; tn.minFilter = THREE.LinearMipmapLinearFilter;
+  tn.generateMipmaps = true; tn.anisotropy = 8; tn.needsUpdate = true;
+  loadPhotos(t, tn);
+  return { color: t, normal: tn };
+}
+
+async function readPixels(url) {
+  const r = await fetch(url);
+  const bmp = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const c = document.createElement('canvas'); c.width = SIZE; c.height = SIZE;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, SIZE, SIZE);
+  return g.getImageData(0, 0, SIZE, SIZE).data;
+}
+
+async function loadPhotos(t, tn) {
+  await Promise.all(PHOTO.map(async (name) => {
+    const i = LAYERS.indexOf(name);
+    try {
+      const base = new URL(`../textures/ground/${name}`, import.meta.url).href;
+      const [c, nh] = await Promise.all([readPixels(base + '.jpg'), readPixels(base + '_nh.jpg')]);
+      const o = i * SIZE * SIZE * 4, d = t.image.data, n = tn.image.data;
+      for (let k = 0; k < SIZE * SIZE; k++) {
+        const q = k * 4;
+        d[o + q] = c[q]; d[o + q + 1] = c[q + 1]; d[o + q + 2] = c[q + 2]; d[o + q + 3] = nh[q + 2]; // alpha = height
+        n[o + q] = nh[q]; n[o + q + 1] = nh[q + 1];
+      }
+    } catch (e) { console.warn('ground photo failed', name, e); }
+  }));
+  t.needsUpdate = true; tn.needsUpdate = true;
 }
