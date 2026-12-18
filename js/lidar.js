@@ -120,11 +120,14 @@ async function evtGrid(box, G) {
   const { decodeLerc } = await import('./decode.js');
   const url = 'https://lfps.usgs.gov/arcgis/rest/services/Landfire_LF2025/LF2025_EVT_CONUS/ImageServer/exportImage?' +
     `bbox=${box.join(',')}&bboxSR=3857&imageSR=3857&size=${G},${G}&format=lerc&interpolation=RSP_NearestNeighbor&f=image`;
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    return await decodeLerc(await r.arrayBuffer());
-  } catch (e) { return null; }
+  for (let a = 0; a < 3; a++) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      if (r.ok) return await decodeLerc(await r.arrayBuffer());
+    } catch (e) { /* retry */ }
+    await new Promise((res) => setTimeout(res, 1500 * (a + 1)));
+  }
+  return null;
 }
 
 export async function loadTrees(z, tx, ty) {
@@ -243,28 +246,62 @@ export async function loadTrees(z, tx, ty) {
       if (trees.length > 5 * 30000) break;
     }
 
-    // Species community from LANDFIRE (30 m map).
+    // Species community from LANDFIRE (30 m map), fetched over a 3x3-tile window so that trees
+    // standing in cells mapped as non-vegetation (towns, fields, roads) take the nearest mapped
+    // tree or shrub community instead of a made-up one.
     const forms = await evtForms();
-    const G = 24, eg = await evtGrid(box, G);
+    const bw = box[2] - box[0], bh = box[3] - box[1];
+    const wbox = [box[0] - bw, box[1] - bh, box[2] + bw, box[3] + bh];
+    const G = 72, eg = await evtGrid(wbox, G);
+    const treeF = (f) => f && ((f[0] >= 1 && f[0] <= 7) || f[0] === 10), shrubF = (f) => f && (f[0] === 8 || f[0] === 9);
+    // Urban forest classes give leaf habit only, not a community: prefer the nearest natural one.
+    const isTree = (f) => treeF(f) && !f[4], isShrub = (f) => shrubF(f) && !f[4];
+    const nearest = (test) => {
+      // multi-source BFS over the grid: code of the nearest cell passing test, within ~0.9 km
+      const out2 = new Int32Array(G * G).fill(-1), d = new Int32Array(G * G).fill(1e9), q = [];
+      for (let i = 0; i < G * G; i++) if (test(forms[eg.data[i]])) { out2[i] = eg.data[i]; d[i] = 0; q.push(i); }
+      for (let h2 = 0; h2 < q.length; h2++) {
+        const i = q[h2], x = i % G, y = (i / G) | 0;
+        if (d[i] >= 36) continue;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= G || yy >= G) continue;
+          const k2 = yy * G + xx; if (d[k2] <= d[i] + 1) continue;
+          d[k2] = d[i] + 1; out2[k2] = out2[i]; q.push(k2);
+        }
+      }
+      return out2;
+    };
+    const nearTree = eg ? nearest(isTree) : null, nearShrub = eg ? nearest(isShrub) : null;
     const n = trees.length / 5;
     const out = new Float32Array(n * 7);
     const counts = {};
+    let mapped = 0;
     for (let t = 0; t < n; t++) {
-      const x = trees[t * 5], y = trees[t * 5 + 1], h = trees[t * 5 + 3];
+      const x = trees[t * 5], y = trees[t * 5 + 1], h = trees[t * 5 + 3], cr = trees[t * 5 + 4];
       let code = 0;
       if (eg) {
-        const gi = Math.min(G - 1, Math.max(0, ((x - box[0]) / (box[2] - box[0]) * G) | 0));
-        const gj = Math.min(G - 1, Math.max(0, ((box[3] - y) / (box[3] - box[1]) * G) | 0));
-        code = eg.data[gj * eg.w + gi];
+        const gi = Math.min(G - 1, Math.max(0, ((x - wbox[0]) / (wbox[2] - wbox[0]) * G) | 0));
+        const gj = Math.min(G - 1, Math.max(0, ((wbox[3] - y) / (wbox[3] - wbox[1]) * G) | 0));
+        const k2 = gj * G + gi;
+        code = eg.data[k2];
+        // measured height decides tree vs shrub; the map gives the community of that kind
+        const tall = h >= 4;
+        const f0 = forms[code];
+        const keep = (f0 && f0[4]) ? code : 0; // urban class: fallback if nothing natural is near
+        if (tall && !isTree(f0)) code = nearTree[k2] >= 0 ? nearTree[k2] : (treeF(f0) ? keep : 0);
+        else if (h < 2.5 && !isShrub(f0)) code = nearShrub[k2] >= 0 ? nearShrub[k2] : (treeF(f0) || shrubF(f0) ? code : 0);
+        else if (!isTree(f0) && !isShrub(f0)) { const c2 = h >= 2.5 ? nearTree[k2] : nearShrub[k2]; code = c2 >= 0 ? c2 : keep; }
       }
       const fm = forms[code];
-      let form = fm ? fm[0] : 0, ever = fm ? fm[1] : 0;
-      // The map gives the community; measured height decides tree vs shrub.
-      if (h < 2.5 && form >= 1 && form <= 7) form = ever ? 9 : 8;
-      if (h >= 4 && (form === 8 || form === 9 || form === 0)) form = ever ? 5 : 1;
-      if (!form) form = h >= 2.5 ? 1 : 8;
+      // no mapped community near this tree: neutral shape, no species invented
+      let form = fm ? fm[0] : 11, ever = fm ? fm[1] : 1;
+      if (fm) mapped++;
+      if (h < 2.5 && ((form >= 1 && form <= 7) || form === 10)) form = form === 10 ? 10 : (ever ? 9 : 8);
+      if (h >= 4 && (form === 8 || form === 9)) form = 11;
+      // mixed conifer-hardwood stands: the measured crown decides (conifers are narrow for their height)
+      if (fm && fm[3] && h >= 4) { if (cr < 0.2 * h) { form = 5; ever = 1; } else if (form === 4 || form === 5) { form = 1; ever = 0; } }
       counts[code] = (counts[code] || 0) + 1;
-      out.set([x - cx, y - cy, trees[t * 5 + 2], h, trees[t * 5 + 4], form, ever], t * 7);
+      out.set([x - cx, y - cy, trees[t * 5 + 2], h, cr, form, ever], t * 7);
     }
     let topCode = 0, topN = 0;
     for (const c2 in counts) if (counts[c2] > topN) { topN = counts[c2]; topCode = +c2; }
@@ -288,7 +325,7 @@ export async function loadTrees(z, tx, ty) {
     }
     return {
       kind: 'trees', trees: out, pts: P.subarray(0, o), samples: new Float32Array(S), cx, cy,
-      survey: c.n, year: c.y, classified: useVeg, species: forms[topCode] ? forms[topCode][2] : null, count: n,
+      survey: c.n, year: c.y, classified: useVeg, species: forms[topCode] ? forms[topCode][2] : null, evtOk: !!eg, mapped, count: n,
     };
   }
   return { kind: 'trees', none: true, reason: 'lidar survey has no points here' };

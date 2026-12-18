@@ -205,11 +205,13 @@ export class Trees {
       const seed = Math.sin(i * 12.9898 + v.cx * 0.001) * 43758.5453, r1 = seed - Math.floor(seed);
       bpos[i * 3] = tr[o] * k; bpos[i * 3 + 1] = tr[o + 2] + off - refH - 0.15; bpos[i * 3 + 2] = -tr[o + 1] * k;
       const bare = winter && !ever && DECIDUOUS.has(form);
-      let c = CELLS.broad;
+      let c = CELLS.generic;
       if (form === 5) c = CELLS.fir; else if (form === 4) c = CELLS.pine; else if (form === 6) c = CELLS.juniper;
       else if (form === 8) c = bare ? CELLS.bareShrub : CELLS.shrub; else if (form === 9) c = CELLS.shrub;
-      else if (form === 2 || form === 7) c = bare ? CELLS.bare : CELLS.gold;
-      else c = bare ? CELLS.bare : CELLS.broad;
+      else if (form === 10) c = CELLS.mangrove;
+      else if (form === 2) c = bare ? CELLS.bare : CELLS.gold;          // cottonwood / willow
+      else if (form === 7) c = bare ? CELLS.bareAspen : CELLS.gold;     // aspen / birch
+      else if (form === 1 || form === 3) c = ever ? CELLS.tropical : bare ? CELLS.bareOak : CELLS.broad;
       // sprite width: conifers are painted narrow inside their cell, so they get the crown diameter as is
       size[i * 2] = Math.max(cr * 2.1, h * 0.25) * (r1 < 0.5 ? -1 : 1); size[i * 2 + 1] = h; // random mirror so neighbours differ
       cell[i * 2] = c; cell[i * 2 + 1] = 0.85 + r1 * 0.3; // tint jitter

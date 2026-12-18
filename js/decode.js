@@ -314,12 +314,24 @@ async function loadLandcover(z, x, y, signal) {
 // (two-pass nearest-label propagation). Fully built-up tiles get the regional natural cover.
 function fillDeveloped(v, z, x) {
   const { w, h, data } = v;
+  // How dry is this area, measured from its own land cover: share of desert scrub and bare
+  // ground (plus half the grassland) among natural, non-water cover.
+  {
+    let nat = 0, dry = 0;
+    for (let i = 0; i < data.length; i++) {
+      const c = data[i];
+      if (c === 0 || c === 5 || c === 8 || c === 7) continue;
+      nat++;
+      if (c === 2 || c === 6) dry++; else if (c === 3) dry += 0.5;
+    }
+    v.arid = nat > 20 ? dry / nat : -1;
+  }
   let dev = 0;
   for (let i = 0; i < data.length; i++) if (data[i] === 5) dev++;
   if (!dev) return v;
   const lon = tileLon(x + 0.5, z) / D2R;
-  const regional = lon < -100 ? 2 : 3; // west: scrub, east: grassland
-  if (dev === data.length || dev > data.length - 8) { data.fill(regional); return v; }
+  const regional = 3; // only used when a tile is entirely built up; the viewer then uses a coarser tile
+  if (dev === data.length || dev > data.length - 8) { data.fill(regional); v.allDev = true; return v; }
   const dist = new Float32Array(w * h);
   for (let i = 0; i < data.length; i++) dist[i] = data[i] === 5 || data[i] === 0 ? 1e9 : 0;
   const relax = (k, q, c) => { if (dist[q] + c < dist[k]) { dist[k] = dist[q] + c; data[k] = data[q]; } };

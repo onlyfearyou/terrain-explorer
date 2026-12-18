@@ -2,8 +2,9 @@
 // top views (horizontal crown discs seen from the air). Colours follow the season.
 import * as THREE from 'three';
 
-export const CELLS = { bare: 0, broad: 1, fir: 2, pine: 3, juniper: 4, shrub: 5, bareShrub: 6, gold: 7 };
-const CW = 256, CH = 512, COLS = 8;
+export const CELLS = { bare: 0, broad: 1, fir: 2, pine: 3, juniper: 4, shrub: 5, bareShrub: 6, gold: 7,
+  bareOak: 8, bareAspen: 9, mangrove: 10, tropical: 11, generic: 12 };
+const CW = 256, CH = 512, COLS = 13;
 
 function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
 const rgb = (c, k = 1) => `rgb(${Math.round(c[0] * 255 * k)},${Math.round(c[1] * 255 * k)},${Math.round(c[2] * 255 * k)})`;
@@ -65,12 +66,43 @@ function paintSide(g, kind, seasonName, r) {
     clumps(g, r, cx, H * 0.62, W * 0.47, H * 0.36, [0.40, 0.42, 0.32], 700, 10);
   } else if (kind === 'bareShrub') {
     for (let i = 0; i < 14; i++) branch(g, r, cx + (r() - 0.5) * 30, H - 2, H * 0.22, Math.PI / 2 + (r() - 0.5) * 1.2, 4, 4, rgb([0.48, 0.41, 0.34]));
+  } else if (kind === 'bareOak') {
+    // round-headed hardwood (oak, maple, beech, hickory): taller trunk, many upward forks, dense twig crown
+    g.globalAlpha = 0.35;
+    const grd = g.createRadialGradient(cx, H * 0.36, 0, cx, H * 0.36, W * 0.46);
+    grd.addColorStop(0, 'rgba(110,98,86,0.8)'); grd.addColorStop(1, 'rgba(110,98,86,0)');
+    g.fillStyle = grd; g.beginPath(); g.ellipse(cx, H * 0.36, W * 0.46, H * 0.3, 0, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = 1;
+    branch(g, r, cx, H - 2, H * 0.3, Math.PI / 2, 12, 7, rgb([0.33, 0.29, 0.26]));
+  } else if (kind === 'bareAspen') {
+    // slender pale trunk, short side branches, narrow crown
+    g.strokeStyle = rgb([0.86, 0.84, 0.78]); g.lineWidth = 8; g.beginPath(); g.moveTo(cx, H); g.lineTo(cx, H * 0.08); g.stroke();
+    for (let i = 0; i < 22; i++) {
+      const y = H * (0.1 + 0.55 * i / 22), sd = r() < 0.5 ? -1 : 1;
+      branch(g, r, cx, y, W * (0.08 + r() * 0.12), Math.PI / 2 + sd * (0.6 + r() * 0.5), 3, 2, rgb([0.55, 0.50, 0.45]));
+    }
+  } else if (kind === 'mangrove') {
+    // arching prop roots under a low, dense, dark crown
+    for (let i = 0; i < 12; i++) {
+      const x0 = cx + (r() - 0.5) * W * 0.8;
+      g.strokeStyle = rgb([0.35, 0.30, 0.24]); g.lineWidth = 3;
+      g.beginPath(); g.moveTo(x0, H); g.quadraticCurveTo((x0 + cx) / 2, H * 0.78, cx + (r() - 0.5) * 20, H * 0.66); g.stroke();
+    }
+    clumps(g, r, cx, H * 0.45, W * 0.48, H * 0.25, [0.16, 0.27, 0.13], 1100, 8);
+  } else if (kind === 'tropical') {
+    // evergreen broadleaf (live oak, hammock hardwoods): broad dense dark crown on a short trunk
+    branch(g, r, cx, H - 2, H * 0.22, Math.PI / 2, 13, 4, rgb(trunk));
+    clumps(g, r, cx, H * 0.4, W * 0.48, H * 0.3, [0.17, 0.29, 0.14], 1200, 8);
+  } else if (kind === 'generic') {
+    // no mapped community nearby: a plain rounded crown, no species features
+    g.fillStyle = rgb(trunk); g.fillRect(cx - 5, H * 0.6, 10, H * 0.4);
+    clumps(g, r, cx, H * 0.38, W * 0.44, H * 0.32, [0.26, 0.34, 0.19], 900, 9);
   }
 }
 
 function paintTop(g, kind, seasonName, r) {
   const W = CW, cx = W / 2, cy = W / 2, R = W * 0.47;
-  if (kind === 'bare' || kind === 'bareShrub') {
+  if (kind === 'bare' || kind === 'bareShrub' || kind === 'bareOak' || kind === 'bareAspen') {
     // seen from above, a bare crown is a dense grey-brown mesh of twigs
     const grd = g.createRadialGradient(cx, cy, 0, cx, cy, R);
     grd.addColorStop(0, 'rgba(92,80,68,0.75)'); grd.addColorStop(0.7, 'rgba(100,88,75,0.5)'); grd.addColorStop(1, 'rgba(100,88,75,0)');
@@ -81,6 +113,7 @@ function paintTop(g, kind, seasonName, r) {
   } else {
     const c = kind === 'fir' ? [0.12, 0.21, 0.12] : kind === 'pine' ? [0.20, 0.30, 0.16] : kind === 'juniper' ? [0.26, 0.32, 0.20]
       : kind === 'shrub' ? [0.40, 0.42, 0.32] : kind === 'gold' ? (seasonName === 'autumn' ? [0.80, 0.63, 0.22] : [0.34, 0.46, 0.21])
+      : kind === 'mangrove' ? [0.16, 0.27, 0.13] : kind === 'tropical' ? [0.17, 0.29, 0.14] : kind === 'generic' ? [0.26, 0.34, 0.19]
       : seasonName === 'autumn' ? [0.72, 0.45, 0.18] : [0.25, 0.38, 0.17];
     clumps(g, r, cx, cy, R, R, c, 700, 9);
   }

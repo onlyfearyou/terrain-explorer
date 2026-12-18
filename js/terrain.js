@@ -21,7 +21,8 @@ function inBasin(latD, lonD) {
 
 // 0 = humid, 1 = arid. Rough climate of the contiguous US from position (arid West, humid East
 // and Pacific Northwest coast).
-function aridity(latD, lonD) {
+// Dryness used only until the measured value (from land cover, see aridAt) has loaded.
+function aridityGuess(latD, lonD) {
   const west = Math.min(Math.max((-98 - lonD) / 6, 0), 1);
   const pnw = Math.min(Math.max((latD - 42) / 3, 0), 1) * Math.min(Math.max((-120 - lonD) / 2, 0), 1);
   return Math.max(0, west * (1 - pnw));
@@ -139,6 +140,24 @@ export class Terrain {
     return h;
   }
 
+  // Dryness of the area around a tile, measured from the land cover of the surrounding ~150 km
+  // (z8 land cover tiles, bilinear between tile centres so there are no steps between areas).
+  aridAt(n, latD, lonD) {
+    const Z = 8, S = 2 ** Z;
+    const fx = (lonD + 180) / 360 * S - 0.5;
+    const fy = (1 - Math.log(Math.tan(Math.PI / 4 + latD * Math.PI / 360)) / Math.PI) / 2 * S - 0.5;
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+    let sum = 0, wsum = 0, missing = 0;
+    for (const [dx, dy, w] of [[0, 0, (1 - tx) * (1 - ty)], [1, 0, tx * (1 - ty)], [0, 1, (1 - tx) * ty], [1, 1, tx * ty]]) {
+      const e = this.store.get('l', Z, x0 + dx, y0 + dy);
+      if (e && e.state === 'ready' && e.value.arid >= 0) { sum += e.value.arid * w; wsum += w; }
+      else { missing++; if (!e && !this.store.dead('l')) this.store.request('l', Z, x0 + dx, y0 + dy, 50); }
+    }
+    if (n) n.aridDone = missing === 0 || wsum > 0.999;
+    // the dry-ground materials switch on at about 0.5: half the natural cover desert scrub or bare
+    return wsum > 0.05 ? Math.min(1, Math.max(0, (sum / wsum - 0.25) * 2)) : aridityGuess(latD, lonD);
+  }
+
   lcSource(z, x, y) {
     // Land cover only for tiles at z8+ (continent-scale WMS requests are very slow); farther
     // tiles use the regional default ground.
@@ -147,6 +166,7 @@ export class Terrain {
       const s = z - dz, tx = x >> s, ty = y >> s;
       const e = this.store.get('l', dz, tx, ty);
       if (e && e.state === 'failed') continue;
+      if (e && e.state === 'ready' && e.value.allDev && dz > 8) continue; // all built up: use the wider area's natural cover
       return { z: dz, x: tx, y: ty, entry: e };
     }
     return null;
@@ -303,6 +323,7 @@ export class Terrain {
     if (n.waterPending) { this.attachWater(n); if (n.waterPending) this.wants++; } // water never holds the loading screen
     if (!vis) return;
     this.visible.push(n);
+    if (!n.aridDone && n.mesh && n.cLL && (this.frame + n.x) % 15 === 0) n.mesh.material.uniforms.uArid.value = this.aridAt(n, n.cLL[0], n.cLL[1]);
   }
 
   // Request the elevation data of the finer tiles this one will split into, so every detail level
@@ -470,7 +491,7 @@ export class Terrain {
         uWater: { value: this.dummyLc },
         uWaterXf: { value: new THREE.Vector4(0, 0, 1, 1) },
         uHasWater: { value: 0 },
-        uArid: { value: aridity(lats[N >> 1] / D2R, lons[N >> 1] / D2R) },
+        uArid: { value: this.aridAt(n, lats[N >> 1] / D2R, lons[N >> 1] / D2R) },
         uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
         uEdge: { value: new THREE.Vector4(0, 0, 0, 0) },
         uSkip: { value: new THREE.Vector4(0, 0, 0, 0) },
@@ -481,6 +502,7 @@ export class Terrain {
     });
     if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.material.dispose(); this.group.remove(n.mesh); }
     const m = new THREE.Mesh(g, mat);
+    n.cLL = [lats[N >> 1] / D2R, lons[N >> 1] / D2R];
     m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
     this.group.add(m);
     n.mesh = m; n.ready = true; n.demSrc = s.src; n.demZ = s.z;
