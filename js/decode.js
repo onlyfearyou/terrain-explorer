@@ -93,7 +93,10 @@ async function lerc() {
 export async function decodeLerc(buf) {
   const L = await lerc();
   const pb = L.decode(buf);
-  return { w: pb.width, h: pb.height, data: pb.pixels[0] };
+  const data = pb.pixels[0], m = pb.mask;
+  // pixels outside the data's coverage (masked) hold undefined values: mark them 0
+  if (m) for (let i = 0; i < data.length; i++) if (!m[i]) data[i] = 0;
+  return { w: pb.width, h: pb.height, data, masked: !!m };
 }
 
 const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(256, 256) : document.createElement('canvas');
@@ -333,13 +336,14 @@ async function loadEvtGround(z, x, y, signal) {
 }
 
 async function loadLandcover(z, x, y, signal) {
-  if (lcState.evtOk || lcState.evtFail < 4) {
+  if (lcState.evtOk || lcState.evtFail < 25) { // per-tile fallback; only give up if LANDFIRE never answers
     try {
       const v = await loadEvtGround(z, x, y, signal);
       lcState.evtOk++; lcState.last = 'e'; v.provider = 'e';
       return fillDeveloped(v, z, x);
     } catch (e) { if (signal?.aborted) throw e; lcState.evtFail++; }
   }
+  if (z < 8) throw new Error('no coarse fallback'); // NLCD WMS is too slow at continental scale
   const v = await loadClasses(NLCD(z, x, y), NLCD_COLORS, signal);
   lcState.last = 'n'; v.provider = 'n'; v.dorm = 1;
   return fillDeveloped(v, z, x);
@@ -370,7 +374,7 @@ function fillDeveloped(v, z, x) {
   const regional = 3; // only used when a tile is entirely built up; the viewer then uses a coarser tile
   if (dev === data.length || dev > data.length - 8) { data.fill(regional); v.allDev = true; return v; }
   const dist = new Float32Array(w * h);
-  for (let i = 0; i < data.length; i++) dist[i] = data[i] === 5 || data[i] === 0 ? 1e9 : 0;
+  for (let i = 0; i < data.length; i++) dist[i] = data[i] === 5 ? 1e9 : 0; // fill built-up cells only, never areas outside the data
   const relax = (k, q, c) => { if (dist[q] + c < dist[k]) { dist[k] = dist[q] + c; data[k] = data[q]; } };
   const pass = (fwd) => {
     for (let jj = 0; jj < h; jj++) {

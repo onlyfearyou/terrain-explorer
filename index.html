@@ -23,10 +23,10 @@
     <ul id="results" hidden></ul>
   </div>
   <section id="sheet">
-    <p class="hint">Tap the map to drop a pin, or search above.</p>
+    <div class="sheet-top"><p class="hint">Pin a spot to walk there in street mode.</p><button id="resume" class="chip">Back to flying</button></div>
     <div class="pinrow">
       <div><strong id="pin-info"></strong><small id="pin-note"></small></div>
-      <button id="drop" disabled>Drop In</button>
+      <button id="drop" disabled>Walk here</button>
     </div>
   </section>
 </main>
@@ -35,9 +35,9 @@
   <div id="view"></div>
   <div id="fade"></div>
   <header class="bar">
-    <button id="back" class="chip" aria-label="Back to map"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Map</button>
+    <button id="back" class="chip" aria-label="Open the map"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Map</button>
     <div class="seg" role="group" aria-label="View mode">
-      <button id="btn-walk" aria-pressed="false">Walk</button>
+      <button id="btn-walk" aria-pressed="false">Street</button>
       <button id="btn-fly" aria-pressed="true">Fly</button>
     </div>
     <button id="btn-data" class="chip" aria-pressed="false" title="Show the measured lidar data behind the trees">Data</button>

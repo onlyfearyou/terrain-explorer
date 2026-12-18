@@ -71,17 +71,37 @@ export class Viewer {
   start() { if (!this.running) { this.running = true; this.t0 = performance.now(); requestAnimationFrame((t) => this.loop(t)); } }
   stop() { this.running = false; }
 
-  // ---------- entry from the map ----------
-  dropIn(latD, lonD) {
-    const lat = latD * D2R, lon = lonD * D2R;
-    this.terrain.initMaterials();
-    this.terrain.setOrigin(lat, lon);
+  // Sun from the southeast, 34° high at a place (fixed, for clear relief shading).
+  placeSun(lat, lon) {
     const E = enu(lat, lon);
-    // Sun from the southeast, 34° high (fixed, for clear relief shading).
     const az = 140 * D2R, el = 34 * D2R;
     const s = [0, 1, 2].map((i) => Math.cos(el) * (Math.sin(az) * E.e[i] + Math.cos(az) * E.n[i]) + Math.sin(el) * E.u[i]);
     this.terrain.uniforms.uSun.value.set(s[0], s[1], s[2]).normalize();
     this.trees.setSun(s, E.u);
+  }
+
+  recentre(lat, lon) {
+    this.terrain.rebase(lat, lon);
+    this.placeSun(lat, lon);
+  }
+
+  // ---------- app start: flying over the US, nothing to wait for ----------
+  startFly(latD, lonD, dist) {
+    const lat = latD * D2R, lon = lonD * D2R;
+    this.terrain.initMaterials();
+    this.recentre(lat, lon);
+    Object.assign(this.fly, { lat, lon, th: 0, dist, heading: 0, pitch: 89 * D2R });
+    this.loading = null;
+    this.setMode('fly', true);
+    this.ui.loading(false);
+    this.start();
+  }
+
+  // ---------- street mode: on foot at a pinned point ----------
+  dropIn(latD, lonD) {
+    const lat = latD * D2R, lon = lonD * D2R;
+    this.terrain.initMaterials();
+    this.recentre(lat, lon);
     Object.assign(this.fly, { lat, lon, th: 0, dist: 650, heading: 0, pitch: 38 * D2R });
     Object.assign(this.walk, { lat, lon, feet: 0, yaw: 0, pitch: 0, vz: 0, grounded: true });
     this.setMode('walk', true);
@@ -321,6 +341,11 @@ export class Viewer {
 
   stepFly() {
     const f = this.fly;
+    if (f.dist < 80000 && !this.anim) {
+      const o = this.terrain.origin;
+      const dl = Math.hypot((f.lat - o.lat) * 6.371e6, (f.lon - o.lon) * 6.371e6 * Math.cos(f.lat));
+      if (dl > 40000) this.recentre(f.lat, f.lon);
+    }
     const g = this.terrain.heightAt(f.lat, f.lon);
     if (g) f.th += (g.h - f.th) * 0.15;
     const E = enu(f.lat, f.lon);

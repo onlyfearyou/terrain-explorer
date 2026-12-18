@@ -26,6 +26,10 @@ function inside(x, y, ring) {
   return c;
 }
 
+export const STATS = { bytes: 0, nodes: 0 };
+export let SPACING = 1.0; // ~1 return per m² at the finest level read: enough for 1 m canopy grids, far less to download
+export const setSpacing = (v) => { SPACING = v; };
+
 async function getDataset(name) {
   let d = datasets.get(name);
   if (!d) {
@@ -83,6 +87,7 @@ async function readNode(ds, key, each) {
   const r = await fetch(EPT_BASE + ds.name + '/ept-data/' + key + '.laz');
   if (!r.ok) throw new Error('laz ' + r.status);
   const buf = new Uint8Array(await r.arrayBuffer());
+  STATS.bytes += buf.length; STATS.nodes++;
   const L = await laz();
   const hv = new DataView(buf.buffer);
   const sx = hv.getFloat64(131, true), sy = hv.getFloat64(139, true), sz = hv.getFloat64(147, true);
@@ -130,7 +135,41 @@ async function evtGrid(box, G) {
   return null;
 }
 
-export async function loadTrees(z, tx, ty) {
+// Finished tiles are kept in the browser's Cache Storage, so a place visited before shows its
+// trees at once.
+const CACHE_V = 'trees-v3';
+async function cached(z, tx, ty, make) {
+  let c = null;
+  const key = `https://cache.local/${CACHE_V}/${z}/${tx}/${ty}`;
+  try { c = await caches.open(CACHE_V); const r = await c.match(key); if (r) return unpack(await r.arrayBuffer()); } catch (e) { c = null; }
+  const v = await make();
+  if (c && v && !v.none && v.evtOk) { try { await c.put(key, new Response(pack(v))); } catch (e) { /* quota */ } }
+  return v;
+}
+function pack(v) {
+  const meta = { ...v }; delete meta.trees; delete meta.pts; delete meta.samples;
+  const mj = new TextEncoder().encode(JSON.stringify(meta));
+  const arrs = [v.trees, v.pts, v.samples].map((a) => a || new Float32Array(0));
+  const head = new Uint32Array([mj.length, ...arrs.map((a) => a.length)]);
+  const pad = (n) => (n + 3) & ~3;
+  const buf = new Uint8Array(16 + pad(mj.length) + arrs.reduce((s2, a) => s2 + a.byteLength, 0));
+  buf.set(new Uint8Array(head.buffer), 0); buf.set(mj, 16);
+  let o = 16 + pad(mj.length);
+  for (const a of arrs) { buf.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), o); o += a.byteLength; }
+  return buf;
+}
+function unpack(ab) {
+  const head = new Uint32Array(ab, 0, 4);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 16, head[0])));
+  let o = 16 + ((head[0] + 3) & ~3);
+  const take = (n) => { const a = new Float32Array(ab.slice(o, o + n * 4)); o += n * 4; return a; };
+  meta.trees = take(head[1]); meta.pts = take(head[2]); meta.samples = take(head[3]);
+  return meta;
+}
+
+export async function loadTrees(z, tx, ty) { return cached(z, tx, ty, () => loadTreesFresh(z, tx, ty)); }
+
+async function loadTreesFresh(z, tx, ty) {
   const box = tileBounds3857(z, tx, ty);
   const cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2;
   const lon = (cx / A) * 57.29578, lat = Math.atan(Math.sinh(cy / A)) * 57.29578;
@@ -147,7 +186,7 @@ export async function loadTrees(z, tx, ty) {
     const root = ds.meta.bounds;
     const span = ds.meta.span || 128;
     let dMax = 0;
-    while (((root[3] - root[0]) / span / 2 ** dMax) * k > 0.5 && dMax < 20) dMax++;
+    while (((root[3] - root[0]) / span / 2 ** dMax) * k > SPACING && dMax < 20) dMax++;
     const keys = await nodesIn(ds, box, dMax);
     if (!keys.length) continue;
 

@@ -81,3 +81,6 @@ body[data-mode="walk"] #jump { display: grid; }
 #btn-data { margin-left: auto; padding: 0 14px; min-height: 44px; font-weight: 700; }
 #btn-data[aria-pressed="true"] { background: #fff; color: #16241c; }
 #hud-trees { font-size: 12px; opacity: .9; max-width: 34em; margin-top: 2px; }
+.sheet-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.sheet-top .hint { margin: 0; }
+#resume { flex: none; background: #16241c; color: #fff; border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; font-weight: 700; }

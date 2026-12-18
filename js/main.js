@@ -74,26 +74,50 @@ const ui = {
   },
 };
 
-$('drop').addEventListener('click', async () => {
-  if (!pin) return;
-  document.body.classList.add('viewing');
+async function ensureViewer() {
   if (!viewer) {
-    ui.loading(true, 'Starting 3D…');
     const { Viewer } = await import('./viewer.js');
     viewer = new Viewer($('view'), ui);
     setupTouch(viewer);
   }
-  ui.loading(true, 'Preparing ground materials…');
+  return viewer;
+}
+const openMap = () => {
+  document.body.classList.remove('viewing');
+  viewer?.stop();
+  picker?.map.resize();
+  // centre the map on where you are flying
+  if (viewer && picker) {
+    const f = viewer.fly, R = 57.29578;
+    picker.map.jumpTo({ center: [f.lon * R, f.lat * R], zoom: Math.max(3, Math.min(15, Math.log2(4e7 / Math.max(f.dist, 50)) - 1)) });
+  }
+};
+const closeMap = () => {
+  document.body.classList.add('viewing');
+  viewer?.resize(); viewer?.start();
+};
+
+// The app opens flying over the mainland US: no place to pick first, nothing to wait for.
+(async () => {
+  document.body.classList.add('viewing');
+  await ensureViewer();
+  viewer.resize();
+  if (!new URLSearchParams(location.search).get('at')) viewer.startFly(39.0, -97.5, 4.2e6);
+})();
+
+// Street mode: pin a point on the map, then walk there on foot.
+$('drop').addEventListener('click', async () => {
+  if (!pin) return;
+  document.body.classList.add('viewing');
+  await ensureViewer();
+  ui.loading(true, 'Loading terrain…');
   await new Promise((r) => setTimeout(r, 30));
   viewer.resize();
   viewer.dropIn(pin.lat, pin.lon);
 });
-$('back').addEventListener('click', () => {
-  document.body.classList.remove('viewing');
-  viewer?.stop();
-  picker?.map.resize();
-});
-$('btn-walk').addEventListener('click', () => viewer?.setMode('walk'));
+$('back').addEventListener('click', openMap);
+$('resume').addEventListener('click', closeMap);
+$('btn-walk').addEventListener('click', () => { if (viewer?.mode !== 'walk') openMap(); });
 $('btn-data').addEventListener('click', () => {
   const on = !document.body.classList.contains('data-on');
   document.body.classList.toggle('data-on', on);

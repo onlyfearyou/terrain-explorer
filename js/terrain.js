@@ -127,6 +127,27 @@ export class Terrain {
     for (const r of this.roots) reset(r);
   }
 
+  // Move the texture-noise origin without reloading anything: only the ENU coordinates baked
+  // into each mesh change (float precision of the ground texture needs them near the viewer).
+  rebase(lat, lon) {
+    this.origin = { lat, lon, ecef: llhToEcef(lat, lon, 0), enu: enu(lat, lon) };
+    const o = this.origin.ecef, E = this.origin.enu;
+    const walk = (n) => {
+      if (n.mesh && n.meshCenter) {
+        const g = n.mesh.geometry, P = g.attributes.position.array, G = g.attributes.aGeo;
+        const c = n.meshCenter, A = G.array;
+        for (let k = 0; k < P.length; k += 3) {
+          const dx = P[k] + c[0] - o[0], dy = P[k + 1] + c[1] - o[1], dz = P[k + 2] + c[2] - o[2];
+          A[k] = dx * E.e[0] + dy * E.e[1] + dz * E.e[2];
+          A[k + 1] = dx * E.n[0] + dy * E.n[1] + dz * E.n[2];
+        }
+        G.needsUpdate = true;
+      }
+      if (n.children) for (const ch of n.children) if (ch) walk(ch);
+    };
+    for (const r of this.roots) walk(r);
+  }
+
   get maxZ() { return this.store.dead('u') ? 18 : 20; }
 
   // ---------- elevation source selection ----------
@@ -180,12 +201,12 @@ export class Terrain {
   lcSource(z, x, y) {
     // Land cover only for tiles at z8+ (continent-scale WMS requests are very slow); farther
     // tiles use the regional default ground.
-    if (this.store.dead('l') || z < 8) return null;
-    for (let dz = Math.min(z, LC_MAX_Z); dz >= 8; dz--) {
+    if (this.store.dead('l') || z < 4) return null;
+    for (let dz = Math.min(z, LC_MAX_Z); dz >= 4; dz--) {
       const s = z - dz, tx = x >> s, ty = y >> s;
       const e = this.store.get('l', dz, tx, ty);
       if (e && e.state === 'failed') continue;
-      if (e && e.state === 'ready' && e.value.allDev && dz > 8) continue; // all built up: use the wider area's natural cover
+      if (e && e.state === 'ready' && e.value.allDev && dz > 4) continue; // all built up: use the wider area's natural cover
       return { z: dz, x: tx, y: ty, entry: e };
     }
     return null;
@@ -337,6 +358,10 @@ export class Terrain {
       n.mesh.material.uniforms.uSkip.value.set(0, 0, 0, 0); n.partial = false;
     }
     n.drawn = this.frame; // the tile selected here (drawn when in view)
+    if (n.mesh) {
+      const ua = n.mesh.material.uniforms.uAppear;
+      if (ua.value < 1) { const now = performance.now(); n.appearT ??= now; ua.value = Math.min(1, (now - n.appearT) / 600); }
+    }
     // Land cover and water load for off-screen tiles near you too, so turning shows them finished.
     if (n.lcPending) { this.attachLc(n); if (n.lcPending) this.want(n); }
     if (n.waterPending) { this.attachWater(n); if (n.waterPending) this.wants++; } // water never holds the loading screen
@@ -455,6 +480,26 @@ export class Terrain {
       }
     }
 
+    // Appear morph: each vertex starts at the parent tile's surface and eases to its own height,
+    // so new detail grows in instead of popping. Edges are left to the edge stitching.
+    const pop = new Float32Array(total);
+    if (coarseSrc[1]) {
+      const hp = new Float32Array(nv);
+      for (let j = 0; j <= N; j += 2) for (let i = 0; i <= N; i += 2)
+        hp[j * (N + 1) + i] = this.sampleSource(coarseSrc[1], n.x + i / N, n.y + j / N, n.z, lats[j] / D2R, lons[i] / D2R);
+      for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+        if (!(i & 1) && !(j & 1)) continue;
+        const i0 = i & ~1, j0 = j & ~1, i1 = Math.min(i0 + 2, N), j1 = Math.min(j0 + 2, N);
+        const fx = (i - i0) / 2, fy = (j - j0) / 2;
+        const a = hp[j0 * (N + 1) + i0], b = hp[j0 * (N + 1) + i1], c2 = hp[j1 * (N + 1) + i0], d = hp[j1 * (N + 1) + i1];
+        hp[j * (N + 1) + i] = (a * (1 - fx) + b * fx) * (1 - fy) + (c2 * (1 - fx) + d * fx) * fy;
+      }
+      for (let j = 1; j < N; j++) for (let i = 1; i < N; i++) {
+        const idx = j * (N + 1) + i, d = hp[idx] - heights[idx];
+        pop[idx] = Number.isFinite(d) && Math.abs(d) < 2000 ? d : 0;
+      }
+    }
+
     // skirts (only hide sub-metre cracks now that edges are stitched)
     const skirt = Math.min((n.widthM / N) * 0.6, 3000) + 2;
     const edges = [];
@@ -473,6 +518,7 @@ export class Terrain {
       uv[dst * 2] = uv[src * 2]; uv[dst * 2 + 1] = uv[src * 2 + 1];
       geo[kd] = geo[ks]; geo[kd + 1] = geo[ks + 1]; geo[kd + 2] = geo[ks + 2];
       sea[dst] = sea[src];
+      pop[dst] = pop[src];
       for (let q = 0; q < 4; q++) morph[dst * 4 + q] = morph[src * 4 + q];
     });
     const index = [];
@@ -494,6 +540,7 @@ export class Terrain {
     g.setAttribute('aGeo', new THREE.BufferAttribute(geo, 3));
     g.setAttribute('aSea', new THREE.BufferAttribute(sea, 1));
     g.setAttribute('aMorph', new THREE.BufferAttribute(morph, 4));
+    g.setAttribute('aPop', new THREE.BufferAttribute(pop, 1));
     g.setIndex(total > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), n.radius);
     const mat = new THREE.ShaderMaterial({
@@ -515,6 +562,7 @@ export class Terrain {
         uTileCenter: { value: new THREE.Vector3(c[0], c[1], c[2]) },
         uEdge: { value: new THREE.Vector4(0, 0, 0, 0) },
         uSkip: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uAppear: { value: coarseSrc[1] ? 0 : 1 },
       },
       vertexShader: terrainVertex,
       fragmentShader: terrainFragment,

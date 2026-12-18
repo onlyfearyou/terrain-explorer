@@ -148,6 +148,7 @@ export class Trees {
       const on = want.has(key);
       if (t.root) {
         t.root.visible = on;
+        if (t.appear && t.appear.value < 1) t.appear.value = Math.min(1, (performance.now() - t.t0) / 700);
         if (on) t.root.position.set(t.ecef[0] - camEcef[0], t.ecef[1] - camEcef[1], t.ecef[2] - camEcef[2]);
       }
       if (!on && t.root && ++t.idle > 600) this.dispose(key, t);
@@ -229,8 +230,12 @@ export class Trees {
       m.frustumCulled = false; m.visible = !this.showData;
       root.add(m); t.meshes.push(m);
     };
-    mk(this.spriteMat, false);
-    mk(this.topMat, true);
+    // per-tile materials (sharing the atlas) so a newly loaded tile fades in instead of popping
+    t.appear = { value: 0 }; t.t0 = performance.now();
+    const own = (m) => new THREE.ShaderMaterial({ uniforms: { ...m.uniforms, uAppear: t.appear }, defines: m.defines,
+      vertexShader: m.vertexShader, fragmentShader: m.fragmentShader, alphaToCoverage: true, side: THREE.DoubleSide });
+    mk(own(this.spriteMat), false);
+    mk(own(this.topMat), true);
     // Data overlay: the raw vegetation returns, coloured by measured height above ground.
     const p = v.pts, np = p.length / 4;
     const pos = new Float32Array(np * 3), col = new Float32Array(np * 3);
@@ -251,7 +256,7 @@ export class Trees {
   }
 
   dispose(key, t) {
-    if (t.root) { this.group.remove(t.root); t.points?.geometry.dispose(); for (const m of t.meshes) m.geometry.dispose(); }
+    if (t.root) { this.group.remove(t.root); t.points?.geometry.dispose(); for (const m of t.meshes) { m.geometry.dispose(); m.material.dispose(); } }
     this.tiles.delete(key);
   }
 }
@@ -261,6 +266,7 @@ attribute vec3 iPos;
 attribute vec2 iSize;
 attribute vec2 iCell;
 uniform float uCols;
+uniform float uAppear;
 uniform float uSideV;
 varying vec2 vUv;
 varying float vTint;
@@ -279,14 +285,14 @@ void main() {
   vUv = vec2((iCell.x + position.x + 0.5) / uCols, (position.z + 0.5) * (1.0 - uSideV));
   // fade in as the view gets steep (side views take over near the horizon)
   float steep = clamp(toCam.y / max(dist, 1e-3), 0.0, 1.0);
-  vFade = smoothstep(0.35, 0.75, steep) * step(2.5, iSize.y);
+  vFade = smoothstep(0.35, 0.75, steep) * step(2.5, iSize.y) * uAppear;
 #else
   vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
   if (dot(right, right) < 1e-6) right = vec3(1.0, 0.0, 0.0);
   p = iPos + right * position.x * iSize.x + vec3(0.0, position.y * iSize.y, 0.0);
   vUv = vec2((iCell.x + position.x + 0.5) / uCols, 1.0 - uSideV + position.y * uSideV);
   float steep = clamp(toCam.y / max(dist, 1e-3), 0.0, 1.0);
-  vFade = 1.0 - smoothstep(0.6, 0.95, steep) * step(2.5, iSize.y) * 0.8;
+  vFade = (1.0 - smoothstep(0.6, 0.95, steep) * step(2.5, iSize.y) * 0.8) * uAppear;
 #endif
   vTint = iCell.y;
   gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(p, 1.0);

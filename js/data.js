@@ -17,8 +17,11 @@ class Pool {
         this.workers.push(w);
       }
       // Lidar tree extraction is heavy: it gets its own worker so terrain decoding never waits on it.
-      this.treeWorker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-      this.treeWorker.onmessage = this.workers[0].onmessage;
+      this.treeWorkers = [0, 1].map(() => {
+        const t = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+        t.onmessage = this.workers[0].onmessage; return t;
+      });
+      this.treeWorker = this.treeWorkers[0];
     } catch (e) { console.warn('workers unavailable', e); this.workers = []; }
   }
   async run(src, z, x, y) {
@@ -31,7 +34,7 @@ class Pool {
       this.jobs.set(id, { resolve, reject });
       // USGS tiles of one 4x4 block go to the same worker, which fetches the block once.
       const wi = src === 'u' ? (((x >> 2) * 7 + (y >> 2) * 13 + z) >>> 0) : this.next++;
-      (src === 'v' && this.treeWorker ? this.treeWorker : this.workers[wi % this.workers.length]).postMessage({ id, src, z, x, y });
+      (src === 'v' && this.treeWorkers ? this.treeWorkers[wi % 2] : this.workers[wi % this.workers.length]).postMessage({ id, src, z, x, y });
       setTimeout(() => { if (this.jobs.has(id)) { this.jobs.delete(id); reject(new Error('timeout')); } }, src === 'v' ? 180000 : 60000);
     });
   }
@@ -46,7 +49,7 @@ export class DataStore {
     this.queue = new Map();     // key -> {priority}
     this.active = 0;
     this.blocks = new Map(); // USGS block key -> tiles in flight
-    this.water = 0; this.veg = 0;          // water downloads in flight (optional data, capped so it can't hog slots)
+    this.water = 0; this.veg = 0; this.lcN = 0;          // water downloads in flight (optional data, capped so it can't hog slots)
     this.maxActive = 12;
     this.frame = 0;
     this.failures = { t: 0, u: 0, l: 0, w: 0 };
@@ -80,7 +83,8 @@ export class DataStore {
     for (;;) {
       let bk = null, bq = null;
       for (const [k, q] of this.queue) {
-        const free = (this.active < this.maxActive && (q.src !== 'w' || this.water < 3) && (q.src !== 'v' || this.veg < 2)) || (q.src === 'u' && this.blocks.has(blockKey(q)));
+        // trees have their own lane (own workers, own downloads) so terrain never starves them
+        const free = q.src === 'v' ? this.veg < 3 : (this.active < this.maxActive && (q.src !== 'w' || this.water < 3) && (q.src !== 'l' || this.lcN < 4)) || (q.src === 'u' && this.blocks.has(blockKey(q)));
         if (free && (!bq || q.priority > bq.priority)) { bk = k; bq = q; }
       }
       if (!bq) break;
@@ -95,10 +99,11 @@ export class DataStore {
     const bkey = q.src === 'u' ? blockKey(q) : null;
     const rides = bkey && this.blocks.has(bkey);
     if (bkey) this.blocks.set(bkey, (this.blocks.get(bkey) || 0) + 1);
-    if (!rides) this.active++;
+    if (!rides && q.src !== 'v') this.active++;
     if (q.src === 'w') this.water++;
     if (q.src === 'v') this.veg++;
-    entry.slot = !rides;
+    if (q.src === 'l') this.lcN = (this.lcN || 0) + 1;
+    entry.slot = !rides && q.src !== 'v';
     pool.run(q.src, q.z, q.x, q.y).then((v) => {
       entry.value = v; entry.state = v ? 'ready' : 'failed';
       if (v?.provider) lastLc = v.provider;
@@ -110,6 +115,7 @@ export class DataStore {
       if (entry.slot) this.active--;
       if (q.src === 'w') this.water--;
       if (q.src === 'v') this.veg--;
+      if (q.src === 'l') this.lcN--;
       if (bkey) { const c = this.blocks.get(bkey) - 1; c > 0 ? this.blocks.set(bkey, c) : this.blocks.delete(bkey); }
       this.onLoad?.();
     });
